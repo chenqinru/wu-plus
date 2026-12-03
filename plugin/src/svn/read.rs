@@ -1,5 +1,8 @@
 use super::*;
-use std::collections::{BTreeMap, HashSet};
+use std::{
+    collections::{BTreeMap, HashSet},
+    thread,
+};
 
 const CONFLICT_ARTIFACTS: [(&str, &str); 4] = [
     ("prev-base-file", "base"),
@@ -920,8 +923,9 @@ fn commit_diff(
         let directory = if entry.is_dir {
             true
         } else if entry.item == "deleted" {
+            // Specifying a revision makes svn info contact the repository.
             match invoke(
-                flags(&["info", "--show-item", "kind", "-r", "BASE"]),
+                flags(&["info", "--show-item", "kind"]),
                 vec![peg(&entry.path)],
             ) {
                 Ok(kind) => kind.trim() != "file",
@@ -1153,7 +1157,7 @@ fn revision_file(
     rev: u64,
     action: &str,
     directory: bool,
-    invoke: &impl Fn(Vec<OsString>, Vec<OsString>) -> Result<String>,
+    invoke: &(impl Fn(Vec<OsString>, Vec<OsString>) -> Result<String> + Sync),
 ) -> Result<Value> {
     if rev == 0 || !matches!(action, "A" | "D" | "M" | "R") {
         return Err(invalid("Select a file change in an SVN revision."));
@@ -1165,16 +1169,6 @@ fn revision_file(
             flags(&["cat", "-r", &rev.to_string()]),
             vec![format!("{address}@{rev}").into()],
         )
-    };
-    let base = if directory || action == "A" {
-        Ok(String::new())
-    } else {
-        content(before)
-    };
-    let head = if directory || action == "D" {
-        Ok(String::new())
-    } else {
-        content(rev)
     };
     let peg_revision = if action == "D" { before } else { rev };
     let patch = || {
@@ -1190,7 +1184,29 @@ fn revision_file(
             vec![format!("{address}@{peg_revision}").into()],
         )
     };
-    let patch = patch()?;
+    let (base, head, patch) = if directory {
+        (Ok(String::new()), Ok(String::new()), patch()?)
+    } else {
+        thread::scope(|scope| -> Result<_> {
+            let read_side =
+                |revision| thread::Builder::new().spawn_scoped(scope, move || content(revision));
+            let base = (action != "A").then(|| read_side(before)).transpose()?;
+            let head = (action != "D").then(|| read_side(rev)).transpose()?;
+            let patch = patch();
+            let join = |worker: Option<thread::ScopedJoinHandle<'_, Result<String>>>| {
+                if let Some(worker) = worker {
+                    worker
+                        .join()
+                        .map_err(|_| RpcError::new("io", "Unable to read SVN revision contents."))?
+                } else {
+                    Ok(String::new())
+                }
+            };
+            let base = join(base);
+            let head = join(head);
+            Ok((base, head, patch?))
+        })?
+    };
     let from = format!("r{before}");
     let to = format!("r{rev}");
     let mut details = if patch_has_properties(&patch) {
@@ -1246,30 +1262,45 @@ fn revision_review(
     rev: u64,
     include_files: bool,
     focus_path: Option<&str>,
-    invoke: &impl Fn(Vec<OsString>, Vec<OsString>) -> Result<String>,
+    invoke: &(impl Fn(Vec<OsString>, Vec<OsString>) -> Result<String> + Sync),
     cancellation: &Cancellation,
 ) -> Result<Value> {
     if rev == 0 {
         return Err(invalid("Select an SVN revision."));
     }
+    const DIRECTORY_REPLACEMENT: &str = "E160005: Cannot replace a directory from within";
     let rev_text = rev.to_string();
-    let target = || vec![format!("{}@{rev}", copy.repository_url).into()];
+    let mut scope = copy.repository_url.as_str();
+    let mut read_revision = |args: Vec<OsString>| {
+        let targets = |url: &str| vec![format!("{url}@{rev}").into()];
+        match invoke(args.clone(), targets(scope)) {
+            Err(error)
+                if scope != copy.url
+                    && (error.kind == "authentication"
+                        || ["E220000", "E220001", "E220002"]
+                            .iter()
+                            .any(|code| error.message.contains(code))) =>
+            {
+                // The account may have access to the checkout but not the repository root.
+                scope = copy.url.as_str();
+                invoke(args, targets(scope))
+            }
+            result => result,
+        }
+    };
     let focus_path = focus_path
         .filter(|_| include_files)
         .map(|path| path.trim_start_matches('/'));
     let stats = if focus_path.is_some() {
         None
     } else {
-        match invoke(
-            flags(&[
-                "diff",
-                "--internal-diff",
-                "--ignore-properties",
-                "--change",
-                &rev_text,
-            ]),
-            target(),
-        ) {
+        match read_revision(flags(&[
+            "diff",
+            "--internal-diff",
+            "--ignore-properties",
+            "--change",
+            &rev_text,
+        ])) {
             Ok(diff) => Some(patch_line_counts(&diff).fold(
                 DiffStat::default(),
                 |mut total, (_, stat)| {
@@ -1278,7 +1309,12 @@ fn revision_review(
                     total
                 },
             )),
-            Err(error) if matches!(error.kind, "output_limit" | "binary") => None,
+            Err(error)
+                if matches!(error.kind, "output_limit" | "binary")
+                    || error.message.contains(DIRECTORY_REPLACEMENT) =>
+            {
+                None
+            }
             Err(error) => return Err(error),
         }
     };
@@ -1286,10 +1322,7 @@ fn revision_review(
         return Ok(json!({"revision":rev,"stats":stats}));
     }
 
-    let log = invoke(
-        flags(&["log", "--xml", "--verbose", "-r", &rev_text]),
-        target(),
-    )?;
+    let log = read_revision(flags(&["log", "--xml", "--verbose", "-r", &rev_text]))?;
     let doc = xml(&log)?;
     let entry = doc
         .descendants()
@@ -1322,7 +1355,10 @@ fn revision_review(
         let directory = node.attribute("kind") == Some("dir");
         let mut review = match revision_file(copy, path, rev, action, directory, invoke) {
             Ok(review) => review,
-            Err(error) if matches!(error.kind, "output_limit" | "binary") => {
+            Err(error)
+                if matches!(error.kind, "output_limit" | "binary")
+                    || (directory && error.message.contains(DIRECTORY_REPLACEMENT)) =>
+            {
                 other.push(path);
                 continue;
             }

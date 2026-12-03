@@ -145,6 +145,29 @@ fn history_is_empty_at_revision_zero() {
 }
 
 #[test]
+fn commit_diff_includes_deleted_files_when_repository_is_unavailable() {
+    let fixture = Repos::new();
+    let root = &fixture.a;
+    svn(root, &["delete", "text.txt"]);
+    fs::write(root.join("unchanged.txt"), "unrelated local edit\n").unwrap();
+    fs::rename(
+        fixture.tmp.path().join("repository"),
+        fixture.tmp.path().join("offline-repository"),
+    )
+    .unwrap();
+
+    let diff = root_request(
+        "read",
+        root,
+        json!({"operation":"commit_diff","paths":["text.txt"]}),
+    );
+    let text = diff["text"].as_str().unwrap();
+    assert!(text.contains("deleted path text.txt"), "{text}");
+    assert!(text.contains("-original\n-line two\n"), "{text}");
+    assert!(!text.contains("unchanged.txt"), "{text}");
+}
+
+#[test]
 fn discovery_and_precise_commits_cover_nested_copies_and_special_names() {
     let fixture = Repos::new();
     let root = &fixture.a;
@@ -788,10 +811,15 @@ fn installed_provider_supports_unicode_working_copy_and_temp_paths() {
 fn svnserve_authentication_failure_and_password_stdin() {
     let fixture = Repos::new();
     let server = fixture.tmp.path().join("repository");
-    fs::write(server.join("conf/svnserve.conf"), "[general]\nanon-access = none\nauth-access = write\npassword-db = passwd\nrealm = wu-plus-subversion-tests\n").unwrap();
+    fs::write(server.join("conf/svnserve.conf"), "[general]\nanon-access = none\nauth-access = write\npassword-db = passwd\nauthz-db = authz\nrealm = wu-plus-subversion-tests\n").unwrap();
     fs::write(
         server.join("conf/passwd"),
         "[users]\nfixture-user = fixture-password\n",
+    )
+    .unwrap();
+    fs::write(
+        server.join("conf/authz"),
+        "[/]\n* =\n[/trunk]\nfixture-user = rw\n",
     )
     .unwrap();
 
@@ -867,6 +895,32 @@ fn svnserve_authentication_failure_and_password_stdin() {
     commit("fixture-password", &url).unwrap();
     assert_eq!(svn(fixture.tmp.path(), &["cat", &format!("{}/trunk/text.txt", fixture.url)]), "authenticated edit\n");
 
+    let review = |revision, password, include_files, focus_path: Option<&str>| {
+        handle(
+            "read",
+            json!({
+                "root":destination,"operation":"revision_review","revision":revision,
+                "include_files":include_files,"focus_path":focus_path,
+                "auth":{"username":"fixture-user","password":password},
+            }),
+            &Cancellation::default(),
+        )
+    };
+    let stats = review(3, "fixture-password", false, None).unwrap();
+    assert_eq!(stats["stats"], json!({"added":1,"deleted":2}));
+    let full = review(3, "fixture-password", true, None).unwrap();
+    assert_eq!(full["stats"], stats["stats"]);
+    assert_eq!(full["files"][0]["path"], "trunk/text.txt");
+    assert_eq!(full["files"][0]["head"], "authenticated edit\n");
+    let focused = review(3, "fixture-password", true, Some("/trunk/text.txt")).unwrap();
+    assert_eq!(focused["files"], full["files"]);
+    let layout = review(1, "fixture-password", true, None).unwrap();
+    assert_eq!(layout["revision"], 1);
+    assert_eq!(layout["message"], "");
+    assert_eq!(
+        review(3, "wrong-password", true, None).unwrap_err().kind,
+        "authentication"
+    );
 }
 
 #[cfg(unix)]

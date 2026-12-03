@@ -132,7 +132,9 @@ impl HistoryList {
         self.rows = rows;
         self.list
             .splice(common..old_len - suffix, self.rows.len() - common - suffix);
-        if let Some(index) = anchor.and_then(|row| self.row_index(row)) {
+        if top.item_ix == 0 && top.offset_in_item == px(0.) {
+            self.list.scroll_to(top);
+        } else if let Some(index) = anchor.and_then(|row| self.row_index(row)) {
             self.list.scroll_to(ListOffset {
                 item_ix: index,
                 offset_in_item: if self.rows.get(index).copied() == anchor {
@@ -334,7 +336,7 @@ mod tests {
     }
 
     #[test]
-    fn refreshing_an_overlapping_page_keeps_the_older_rows_and_anchor() {
+    fn refreshing_an_overlapping_page_keeps_older_rows_and_preserves_scroll_intent() {
         let page = |revisions: &[u64], next_before| Page {
             revisions: revisions
                 .iter()
@@ -365,6 +367,14 @@ mod tests {
         assert_eq!(top.offset_in_item, px(4.));
         assert_eq!(history.entries.len(), 6);
         assert_eq!(history.next_page(), None);
+
+        history.panel.list.scroll_to(ListOffset::default());
+        history.receive_in_panel(page(&[11, 10, 9], Some(8)), false);
+
+        let top = history.panel.list.logical_scroll_top();
+        assert_eq!(top.item_ix, 0);
+        assert_eq!(top.offset_in_item, px(0.));
+        assert_eq!(history.panel.rows.first().map(|row| row.revision), Some(11));
     }
 
     #[test]
