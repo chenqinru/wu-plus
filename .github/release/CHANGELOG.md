@@ -4,9 +4,19 @@ All notable user-facing changes to Wu are listed here, newest first.
 
 ## Unreleased
 
+## 1.6.0 - 2026-12-03
+
+- Add support for opening projects in Dev Containers.
+- Replace aws-lc with ring for https.
+- Fix Chinese and other input methods stopping on Linux X11.
+- Fix Node.js language servers failing in projects with old node versions pinned.
+- Fix config files opening as JSON instead of JSONC.
+- List Wu under Windows Settings > Apps > Default apps.
+- Fix agent chats jumping when scrolling through a chat.
+
 ## 1.5.0 - 2026-11-22
 
-- Add support Antigravity.
+- Add support for Antigravity.
 - Thinner, rounded scrollbar in the editor.
 - Much lower CPU use while agents are working, and smoother long chats.
 - Agents left idle for 15 minutes are terminated till the next message is sent.
