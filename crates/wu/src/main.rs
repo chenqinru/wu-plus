@@ -6,7 +6,7 @@ mod wu;
 
 use anyhow::{Context as _, Result};
 use clap::Parser;
-use cli::FORCE_CLI_MODE_ENV_VAR_NAME;
+use cli::{FORCE_CLI_MODE_ENV_VAR_NAME, strip_wu_url_prefix};
 use client::{Client, ProxySettings, UserStore};
 use collections::HashMap;
 use db::kvp::KeyValueStore;
@@ -1450,7 +1450,7 @@ struct Args {
     ///
     /// This overrides the default platform-specific data directory location.
     /// On macOS, the default is `~/Library/Application Support/Wu Plus`.
-    /// On Linux/FreeBSD, the default is `$XDG_DATA_HOME/wu plus`.
+    /// On Linux/FreeBSD, the default is `$XDG_DATA_HOME/wu-plus` (or an existing legacy profile).
     /// On Windows, the default is `%LOCALAPPDATA%\Wu Plus`.
     #[arg(long, value_name = "DIR", verbatim_doc_comment)]
     user_data_dir: Option<String>,
@@ -1567,8 +1567,7 @@ fn parse_url_arg(arg: &str) -> String {
         Ok(path) => format!("file://{}", path.display()),
         Err(_) => {
             if arg.starts_with("file://")
-                || arg.starts_with("wu-plus://")
-                || arg.starts_with("wu://")
+                || strip_wu_url_prefix(arg).is_some()
                 || arg.starts_with("wu-cli://")
                 || arg.starts_with("ssh://")
             {

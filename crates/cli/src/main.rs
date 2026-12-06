@@ -13,7 +13,7 @@ use crate::completions::Shell;
 
 use anyhow::{Context as _, Result};
 use clap::{CommandFactory, Parser};
-use cli::{CliRequest, CliResponse, IpcHandshake, ipc::IpcOneShotServer};
+use cli::{CliRequest, CliResponse, IpcHandshake, ipc::IpcOneShotServer, strip_wu_url_prefix};
 use parking_lot::Mutex;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -31,7 +31,7 @@ use walkdir::WalkDir;
 
 use std::io::IsTerminal;
 
-const URL_PREFIX: [&'static str; 6] = ["wu-plus://", "wu://", "http://", "https://", "file://", "ssh://"];
+const OTHER_URL_PREFIXES: [&str; 4] = ["http://", "https://", "file://", "ssh://"];
 
 struct Detect;
 
@@ -666,7 +666,11 @@ fn run() -> Result<()> {
     let wsl = None;
 
     for path in args.paths_with_position.iter() {
-        if URL_PREFIX.iter().any(|&prefix| path.starts_with(prefix)) {
+        if strip_wu_url_prefix(path).is_some()
+            || OTHER_URL_PREFIXES
+                .into_iter()
+                .any(|prefix| path.starts_with(prefix))
+        {
             urls.push(path.to_string());
         } else if path == "-" && args.paths_with_position.len() == 1 {
             let file = NamedTempFile::new()?;
@@ -921,7 +925,8 @@ mod linux {
     impl InstalledApp for App {
         fn zed_version_string(&self) -> String {
             format!(
-                "Wu {}{}{} – {}",
+                "{} {}{}{} – {}",
+                paths::APP_NAME,
                 if *release_channel::RELEASE_CHANNEL_NAME == "stable" {
                     "".to_string()
                 } else {
@@ -1212,7 +1217,8 @@ mod windows {
     impl InstalledApp for App {
         fn zed_version_string(&self) -> String {
             format!(
-                "Wu {}{}{} – {}",
+                "{} {}{}{} – {}",
+                paths::APP_NAME,
                 if *release_channel::RELEASE_CHANNEL_NAME == "stable" {
                     "".to_string()
                 } else {

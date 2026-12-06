@@ -306,6 +306,30 @@ pub(super) fn status_entries(
             diff_stat: None,
         });
     }
+    let absent = changes
+        .iter()
+        .filter(|entry| !entry.is_dir && matches!(entry.item.as_str(), "deleted" | "missing"))
+        .map(|entry| peg(copy.root.join(&entry.path)))
+        .collect::<Vec<_>>();
+    if !absent.is_empty() {
+        let mut directories = HashSet::new();
+        for targets in absent.chunks(32) {
+            // SVN can return valid XML for the remaining targets when a node
+            // disappeared between the status and info queries.
+            let output = process::info_allowing_missing_targets(&copy.root, targets, cancellation)?;
+            directories.extend(
+                xml(&output)?
+                    .descendants()
+                    .filter(|node| {
+                        node.has_tag_name("entry") && node.attribute("kind") == Some("dir")
+                    })
+                    .filter_map(|node| relative(&copy.root, node.attribute("path")?)),
+            );
+        }
+        for entry in &mut changes {
+            entry.is_dir |= directories.contains(&entry.path);
+        }
+    }
     hide_conflict_artifacts(copy, &mut changes, cancellation)?;
     changes.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(changes)
@@ -609,33 +633,64 @@ pub(super) fn run(params: Read, cancellation: &Cancellation) -> Result<Value> {
             };
             let args = flags(&["diff", "--internal-diff", "--change", rev]);
             let patch = invoke(args, vec![peg(&target)])?;
-            let mut response = json!({"path":path,"text":patch,"warning":warning()});
+            let mut response = json!({"path":path,"text":patch});
+            let mut directory = target.is_dir();
             if let Ok(rev) = rev.parse::<u64>()
                 && rev > 0
+                && !patch.is_empty()
             {
                 let before = (rev - 1).to_string();
                 let after = rev.to_string();
                 let from = format!("r{before}");
                 let to = format!("r{after}");
-                if target.is_file() {
-                    let cat = |revision: &str| {
-                        invoke(flags(&["cat", "-r", revision]), vec![peg(&target)])
-                    };
-                    if let (Ok(base), Ok(head)) = (cat(&before), cat(&after)) {
-                        response["file"] = diff_pair(&path, base, head, from.clone(), to.clone());
+                let summary = invoke(
+                    flags(&[
+                        "diff",
+                        "--summarize",
+                        "--xml",
+                        "--depth",
+                        "empty",
+                        "--change",
+                        &after,
+                    ]),
+                    vec![peg(&target)],
+                )?;
+                let summary = xml(&summary)?;
+                if let Some(node) = summary.descendants().find(|node| node.has_tag_name("path")) {
+                    directory = node.attribute("kind") == Some("dir");
+                    let added = node.attribute("item") == Some("added");
+                    let deleted = node.attribute("item") == Some("deleted");
+                    if !directory && !patch_is_binary(&patch) {
+                        let cat = |revision: &str, exists| {
+                            if exists {
+                                invoke(flags(&["cat", "-r", revision]), vec![peg(&target)])
+                            } else {
+                                Ok(String::new())
+                            }
+                        };
+                        if let (Ok(base), Ok(head)) = (cat(&before, !added), cat(&after, !deleted))
+                        {
+                            response["file"] =
+                                diff_pair(&path, base, head, from.clone(), to.clone());
+                        }
+                    }
+                    if patch_has_properties(&patch) && !directory {
+                        response["details"] = property_diff(&path, from, to, |head| {
+                            if (head && deleted) || (!head && added) {
+                                return Ok(BTreeMap::new());
+                            }
+                            read_properties(
+                                &invoke,
+                                peg(&target),
+                                Some(if head { &after } else { &before }),
+                            )
+                        })?;
                     }
                 }
-                if patch_has_properties(&patch) && !target.is_dir() {
-                    response["details"] = property_diff(&path, from, to, |revision| {
-                        read_properties(
-                            &invoke,
-                            peg(&target),
-                            Some(if revision { &after } else { &before }),
-                        )
-                    })?;
-                }
             }
-            response["reason"] = diff_reason(&patch, target.is_dir()).into();
+            cancellation.check()?;
+            response["reason"] = diff_reason(&patch, directory).into();
+            response["warning"] = json!(warning());
             return Ok(response);
         }
         Operation::History { path, before } => {
@@ -920,22 +975,7 @@ fn commit_diff(
         cancellation.check()?;
         // SVN may descend into an added directory even with --depth empty in a
         // diff. Read the selected directory's properties directly.
-        let directory = if entry.is_dir {
-            true
-        } else if entry.item == "deleted" {
-            // Specifying a revision makes svn info contact the repository.
-            match invoke(
-                flags(&["info", "--show-item", "kind"]),
-                vec![peg(&entry.path)],
-            ) {
-                Ok(kind) => kind.trim() != "file",
-                Err(error) if error.kind == "svn" => true,
-                Err(error) => return Err(error),
-            }
-        } else {
-            false
-        };
-        if !directory {
+        if !entry.is_dir {
             file_targets.push(literal_local_target(&entry.path));
         } else if entry.props == "modified" {
             let details = property_diff(&entry.path, "BASE".into(), "WORKING".into(), |head| {
@@ -1084,34 +1124,33 @@ fn working_diff(
             || metadata.as_ref().is_some_and(|metadata| {
                 metadata.is_file() && metadata.len() <= MAX_DIFF_TEXT as u64
             }));
-    let (file, unavailable) =
-        if possible_text && !patch.contains("Cannot display: file marked as a binary type") {
-            let head = if removed {
-                Some(String::new())
-            } else {
-                read_small_text(&head_target)
-            };
-            let base = if added || unversioned {
-                Some(String::new())
-            } else {
-                match invoke(flags(&["cat", "-r", "BASE"]), vec![peg(&base_target)]) {
-                    Ok(base) => Some(base),
-                    Err(error) if matches!(error.kind, "binary" | "output_limit" | "svn") => None,
-                    Err(error) => return Err(error),
-                }
-            };
-            match (base, head) {
-                (Some(base), Some(head)) => {
-                    let differs = base != head;
-                    let file = diff_pair(after, base, head, "BASE".into(), "WORKING".into());
-                    let unavailable = differs && file.is_null();
-                    (file, unavailable)
-                }
-                _ => (Value::Null, true),
-            }
+    let (file, unavailable) = if possible_text && !patch_is_binary(&patch) {
+        let head = if removed {
+            Some(String::new())
         } else {
-            (Value::Null, !directory)
+            read_small_text(&head_target)
         };
+        let base = if added || unversioned {
+            Some(String::new())
+        } else {
+            match invoke(flags(&["cat", "-r", "BASE"]), vec![peg(&base_target)]) {
+                Ok(base) => Some(base),
+                Err(error) if matches!(error.kind, "binary" | "output_limit" | "svn") => None,
+                Err(error) => return Err(error),
+            }
+        };
+        match (base, head) {
+            (Some(base), Some(head)) => {
+                let differs = base != head;
+                let file = diff_pair(after, base, head, "BASE".into(), "WORKING".into());
+                let unavailable = differs && file.is_null();
+                (file, unavailable)
+            }
+            _ => (Value::Null, true),
+        }
+    } else {
+        (Value::Null, !directory)
+    };
     let properties_changed = patch_has_properties(&patch)
         || status.is_some_and(|entry| matches!(entry.props.as_str(), "modified" | "conflicted"))
         || moved;
@@ -1409,10 +1448,16 @@ fn patch_has_properties(patch: &str) -> bool {
         .any(|line| line.starts_with("Property changes on: "))
 }
 
+fn patch_is_binary(patch: &str) -> bool {
+    patch
+        .lines()
+        .any(|line| line == "Cannot display: file marked as a binary type.")
+}
+
 fn diff_reason(patch: &str, directory: bool) -> &'static str {
     if directory {
         "directory"
-    } else if patch.contains("Cannot display: file marked as a binary type") {
+    } else if patch_is_binary(patch) {
         "binary"
     } else {
         "empty"
@@ -1703,29 +1748,70 @@ fn conflict(
 // SVN writes property conflicts as a text reject file. The delimiters include
 // full labels, and the value immediately before a delimiter may end mid-line.
 fn property_conflict_values(reject: &str) -> Option<[(&'static str, String); 3]> {
-    use std::fmt::Write as _;
-
     const LOCAL: &str = "<<<<<<< (local property value)\n";
     const BASE: &str = "||||||| (incoming 'changed from' value)\n";
-    const INCOMING: &str = ">>>>>>> (incoming 'changed to' value)";
+    const INCOMING: &str = ">>>>>>> (incoming 'changed to' value)\n";
     let reject = reject.replace("\r\n", "\n");
-    let mut rest = reject.as_str();
+    let mut sections = reject
+        .split_inclusive('\n')
+        .scan(0, |offset, line| {
+            let start = *offset;
+            *offset += line.len();
+            Some((start, *offset, line))
+        })
+        .filter_map(|(start, end, line)| {
+            let title = line.strip_prefix("Trying to ")?.strip_suffix("'\n")?;
+            let name = [
+                "add new property '",
+                "change property '",
+                "delete property '",
+            ]
+            .into_iter()
+            .find_map(|prefix| title.strip_prefix(prefix))?;
+            let explanation = reject.get(end..)?.strip_prefix("but ")?;
+            let (explanation, _) = explanation.split_once('\n')?;
+            Some((start, end + "but ".len() + explanation.len() + 1, name))
+        })
+        .peekable();
+    if sections.peek()?.0 != 0 {
+        return None;
+    }
     let mut views = [
         ("property_base", String::new()),
         ("property_mine", String::new()),
         ("property_incoming", String::new()),
     ];
-    while !rest.trim().is_empty() {
-        let (header, tail) = rest.split_once(LOCAL)?;
-        let (_, header) = header.rsplit_once("property '")?;
-        let (name, _) = header.split_once("'\n")?;
-        let (mine, tail) = tail.split_once(BASE)?;
-        let (base, tail) = tail.split_once("=======\n")?;
-        let (incoming, after) = tail.split_once(INCOMING)?;
-        for ((_, view), value) in views.iter_mut().zip([base, mine, incoming]) {
-            let _ = writeln!(view, "{name} = {value}");
+    while let Some((_, body, name)) = sections.next() {
+        let boundary = sections.peek().map_or(reject.len(), |section| section.0);
+        let mut rest = reject.get(body..boundary)?;
+        if !rest.contains(LOCAL) {
+            return None;
         }
-        rest = after;
+        let mut values = [String::new(), String::new(), String::new()];
+        while let Some((context, conflict)) = rest.split_once(LOCAL) {
+            let (conflict, after) = conflict.split_once(INCOMING)?;
+            let (mine, conflict) = conflict.split_once(BASE)?;
+            let (base, incoming) = conflict.split_once("=======\n")?;
+            if incoming.contains("=======\n") {
+                // In this hunk the bare separator cannot be distinguished
+                // from property text. Keep the original reject file available.
+                return None;
+            }
+            for (value, section) in values.iter_mut().zip([base, mine, incoming]) {
+                value.push_str(context);
+                value.push_str(section);
+            }
+            rest = after;
+        }
+        for ((_, view), value) in views.iter_mut().zip(values) {
+            view.push_str(name);
+            view.push_str(" = ");
+            view.push_str(&value);
+            view.push_str(rest);
+            if !view.ends_with('\n') {
+                view.push('\n');
+            }
+        }
     }
-    (!views[0].1.is_empty()).then_some(views)
+    Some(views)
 }

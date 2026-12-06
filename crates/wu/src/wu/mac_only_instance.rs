@@ -20,14 +20,23 @@ const FORWARD_TIMEOUT: Duration = Duration::from_millis(250);
 // for large user IDs.
 const DATA_DIR_PORT_BASE: u16 = 30000;
 const DATA_DIR_PORT_RANGE: u16 = 10000;
+const DEV_DATA_DIR_PORT_BASE: u16 = 40000;
+const DEV_DATA_DIR_PORT_RANGE: u16 = 5000;
 const MAX_FORWARDED_REQUEST_BYTES: u64 = 1024 * 1024;
 
 fn address() -> SocketAddr {
     let uid = unsafe { libc::getuid() };
     let hash = paths::macos_data_dir_instance_hash() ^ u64::from(uid);
-    let user_port = DATA_DIR_PORT_BASE + (hash % u64::from(DATA_DIR_PORT_RANGE)) as u16;
-
+    let user_port = instance_port(hash, *release_channel::RELEASE_CHANNEL);
     SocketAddr::V4(SocketAddrV4::new(LOCALHOST, user_port))
+}
+
+fn instance_port(hash: u64, channel: ReleaseChannel) -> u16 {
+    let (base, range) = match channel {
+        ReleaseChannel::Dev => (DEV_DATA_DIR_PORT_BASE, DEV_DATA_DIR_PORT_RANGE),
+        ReleaseChannel::Stable => (DATA_DIR_PORT_BASE, DATA_DIR_PORT_RANGE),
+    };
+    base + (hash % u64::from(range)) as u16
 }
 
 fn instance_handshake() -> String {
@@ -164,4 +173,17 @@ fn forward_request(stream: &mut TcpStream, request: &RawOpenRequest) -> anyhow::
     stream.write_all(&serde_json::to_vec(request)?)?;
     stream.shutdown(std::net::Shutdown::Write)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn separates_channels_without_changing_stable_instance_ports() {
+        for (hash, stable_port) in [(0, 30_000), (9_999, 39_999), (10_001, 30_001)] {
+            assert_eq!(instance_port(hash, ReleaseChannel::Stable), stable_port);
+            assert!((40_000..45_000).contains(&instance_port(hash, ReleaseChannel::Dev)));
+        }
+    }
 }

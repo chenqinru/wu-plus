@@ -47,8 +47,8 @@ use std::{
 use theme_settings::ThemeSettings;
 use ui::{
     ContextMenu, ContextMenuEntry, ContextMenuItem, DecoratedIcon, IconButtonShape, IconDecoration,
-    IconDecorationKind, Indicator, PopoverMenu, PopoverMenuHandle, Tab, TabBar,
-    Tooltip, prelude::*, right_click_menu,
+    IconDecorationKind, Indicator, PopoverMenu, PopoverMenuHandle, Tab, TabBar, Tooltip,
+    prelude::*, right_click_menu,
 };
 use util::{
     ResultExt, debug_panic, markdown::MarkdownInlineCode, maybe, paths::PathStyle,
@@ -1264,8 +1264,11 @@ impl Pane {
         cx: &mut Context<Self>,
     ) {
         let new_id = item.item_id();
-        if !PreviewTabsSettings::get_global(cx).enabled || self.index_for_item_id(new_id).is_some()
-        {
+        if let Some(index) = self.existing_item_index(item.as_ref(), cx) {
+            self.activate_item(index, false, true, window, cx);
+            return;
+        }
+        if !PreviewTabsSettings::get_global(cx).enabled {
             self.add_item(item, false, true, None, window, cx);
             return;
         }
@@ -1343,28 +1346,7 @@ impl Pane {
             )
         };
 
-        // Does the item already exist?
-        let project_entry_id = if item.buffer_kind(cx) == ItemBufferKind::Singleton {
-            item.project_entry_ids(cx).first().copied()
-        } else {
-            None
-        };
-
-        let existing_item_index = self.items.iter().position(|existing_item| {
-            if existing_item.item_id() == item.item_id() {
-                true
-            } else if existing_item.buffer_kind(cx) == ItemBufferKind::Singleton {
-                existing_item
-                    .project_entry_ids(cx)
-                    .first()
-                    .is_some_and(|existing_entry_id| {
-                        Some(existing_entry_id) == project_entry_id.as_ref()
-                    })
-            } else {
-                false
-            }
-        });
-        if let Some(existing_item_index) = existing_item_index {
+        if let Some(existing_item_index) = self.existing_item_index(item.as_ref(), cx) {
             // If the item already exists, move it to the desired destination and activate it
 
             if existing_item_index != insertion_index {
@@ -1415,6 +1397,29 @@ impl Pane {
         if let Some(replacement) = replacement {
             self.remove_item(replacement, false, false, window, cx);
         }
+    }
+
+    fn existing_item_index(&self, item: &dyn ItemHandle, cx: &App) -> Option<usize> {
+        let project_entry_id = if item.buffer_kind(cx) == ItemBufferKind::Singleton {
+            item.project_entry_ids(cx).first().copied()
+        } else {
+            None
+        };
+
+        self.items.iter().position(|existing_item| {
+            if existing_item.item_id() == item.item_id() {
+                true
+            } else if existing_item.buffer_kind(cx) == ItemBufferKind::Singleton {
+                existing_item
+                    .project_entry_ids(cx)
+                    .first()
+                    .is_some_and(|existing_entry_id| {
+                        Some(existing_entry_id) == project_entry_id.as_ref()
+                    })
+            } else {
+                false
+            }
+        })
     }
 
     pub fn add_item(
@@ -3757,15 +3762,14 @@ impl Pane {
                 // The border adds 1-2px which can push max_offset back to 0, creating a loop.
                 let is_scrollable = max_scroll > px(2.0);
                 let has_active_unpinned_tab = self.active_item_index >= self.pinned_tab_count;
-                h_flex()
-                    .gap_1()
-                    .pl_1()
-                    .children(pinned_tabs)
-                    .when(is_scrollable && is_scrolled, |this| {
+                h_flex().gap_1().pl_1().children(pinned_tabs).when(
+                    is_scrollable && is_scrolled,
+                    |this| {
                         this.when(has_active_unpinned_tab, |this| this.border_r_2())
                             .when(!has_active_unpinned_tab, |this| this.border_r_1())
                             .border_color(cx.theme().colors().border)
-                    })
+                    },
+                )
             }))
             .child(self.render_unpinned_tabs_container(
                 unpinned_tabs,
@@ -9078,6 +9082,38 @@ mod tests {
         for split_direction in SplitDirection::all() {
             test_single_pane_split(["A", "B"], split_direction, SplitMode::MovePane, cx).await;
         }
+    }
+
+    #[gpui::test]
+    async fn preview_of_the_same_project_entry_keeps_the_existing_tab(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update_global::<SettingsStore, ()>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.preview_tabs.get_or_insert_default().enabled = Some(true);
+            });
+        });
+
+        let project = Project::test(FakeFs::new(cx.executor()), None, cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+
+        pane.update_in(cx, |pane, window, cx| {
+            let project_item = TestProjectItem::new(1, "file.txt", cx);
+            let first = cx.new(|cx| {
+                TestItem::new(cx).with_project_items(std::slice::from_ref(&project_item))
+            });
+            let duplicate = cx.new(|cx| TestItem::new(cx).with_project_items(&[project_item]));
+            pane.add_preview_item(Box::new(first.clone()), window, cx);
+            pane.add_preview_item(Box::new(duplicate), window, cx);
+
+            assert_eq!(pane.items_len(), 1);
+            assert_eq!(
+                pane.active_item().map(|item| item.item_id()),
+                Some(first.entity_id())
+            );
+            assert_eq!(pane.preview_item_id(), Some(first.entity_id()));
+        });
     }
 
     #[gpui::test]

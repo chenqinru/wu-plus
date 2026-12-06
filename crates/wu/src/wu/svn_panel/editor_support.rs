@@ -1,5 +1,7 @@
 use super::*;
-use editor::{Addon, GitBlame, HiddenUnstagedDiffHunkRenderer};
+use editor::{
+    Addon, ExternalBlameProvider, ExternalBlameSettings, GitBlame, HiddenUnstagedDiffHunkRenderer,
+};
 use git::blame::BlameEntry;
 use language::{Buffer, BufferEvent};
 use project::ProjectItem as _;
@@ -17,7 +19,6 @@ impl Addon for Attachment {
 struct Source {
     root: PathBuf,
     path: String,
-    client: Arc<rpc::Client>,
 }
 
 struct FileHistory {
@@ -51,7 +52,10 @@ impl SvnPanel {
                 let state = state.read(cx);
                 changed_roots.iter().any(|root| {
                     state.path.starts_with(root)
-                        || state.source.as_ref().is_some_and(|source| &source.root == root)
+                        || state
+                            .source
+                            .as_ref()
+                            .is_some_and(|source| &source.root == root)
                 })
             })
             .collect::<Vec<_>>();
@@ -101,6 +105,13 @@ impl SvnPanel {
                 let state = existing.read(cx);
                 if state.source.is_none() && state.locate.is_none() {
                     existing.update(cx, |state, cx| state.locate(window, cx));
+                } else if state.source.is_some()
+                    && self
+                        .client
+                        .as_ref()
+                        .is_none_or(|client| !client.is_connected())
+                {
+                    existing.update(cx, |state, cx| state.load_base(window, cx));
                 }
                 return;
             }
@@ -224,40 +235,38 @@ fn svn_path(absolute: &Path) -> Option<(PathBuf, String)> {
     None
 }
 
+async fn editor_client(
+    panel: &WeakEntity<SvnPanel>,
+    provider: &Provider,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<Arc<rpc::Client>, rpc::Error> {
+    panel
+        .update(cx, |panel, cx| {
+            if panel.provider.as_ref() == Some(provider) {
+                panel.connection(cx)
+            } else {
+                None
+            }
+        })
+        .ok()
+        .flatten()
+        .ok_or_else(authentication::cancelled)?
+        .await
+}
+
 impl FileHistory {
     fn locate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let absolute = self.path.clone();
         let probe = cx.background_spawn(async move { svn_path(&absolute) });
-        let panel = self.panel.clone();
-        let provider = self.provider.clone();
         self.locate = Some(cx.spawn_in(window, async move |state, cx| {
             let located = probe.await;
-            let Some((root, path)) = located else {
-                return;
-            };
-            let Ok(Some(connection)) = panel.update(cx, |panel, cx| {
-                if panel.provider.as_ref() == Some(&provider) {
-                    panel.connection(cx)
-                } else {
-                    None
-                }
-            }) else {
-                return;
-            };
-            let outcome = connection.await;
             state
                 .update_in(cx, |state, window, cx| {
                     state.locate = None;
-                    match outcome {
-                        Ok(client) => {
-                            state.source = Some(Source { root, path, client });
-                            state.install_blame_loader(window, cx);
-                            state.load_base(window, cx);
-                        }
-                        Err(error) => {
-                            log::debug!("SVN editor connection failed: {}", error.message);
-                            panel.update(cx, |panel, _| panel.connecting = None).ok();
-                        }
+                    if let Some((root, path)) = located {
+                        state.source = Some(Source { root, path });
+                        state.install_blame_loader(window, cx);
+                        state.load_base(window, cx);
                     }
                 })
                 .ok();
@@ -276,7 +285,19 @@ impl FileHistory {
         });
         self.editor
             .update(cx, |editor, cx| {
-                editor.set_external_blame_loader(Some(loader), window, cx);
+                let provider = ExternalBlameProvider {
+                    load: loader,
+                    settings: |cx| {
+                        let settings = ProjectSettings::get_global(cx).svn;
+                        ExternalBlameSettings {
+                            show_change_markers: settings.show_change_markers,
+                            inline_blame: settings.inline_blame,
+                            blame_gutter: settings.blame_gutter,
+                        }
+                    },
+                    action_label: || t!("SVN Blame"),
+                };
+                editor.set_external_blame_provider(Some(provider), window, cx);
             })
             .ok();
     }
@@ -285,25 +306,36 @@ impl FileHistory {
         let Some(source) = self.source.clone() else {
             return;
         };
+        let panel = self.panel.clone();
+        let provider = self.provider.clone();
         let buffer = self.buffer.clone();
-        let request = cx.background_spawn(async move {
-            source
-                .client
-                .request(
-                    source.client.next_id(),
-                    "read",
-                    json!({
-                        "operation":"editor_base", "root":source.root, "path":source.path,
-                    }),
-                )
-                .await
-        });
         self.read_base = Some(cx.spawn_in(window, async move |state, cx| {
-            let reply = request.await;
-            let Ok(reply) = reply else {
-                return;
+            let client = match editor_client(&panel, &provider, cx).await {
+                Ok(client) => client,
+                Err(error) => {
+                    log::debug!("SVN editor connection failed: {}", error.message);
+                    return;
+                }
             };
-            let base = reply["base"].as_str().map(normalize_lines);
+            let request = cx.background_spawn(async move {
+                client
+                    .request(
+                        client.next_id(),
+                        "read",
+                        json!({
+                            "operation":"editor_base", "root":source.root, "path":source.path,
+                        }),
+                    )
+                    .await
+                    .map(|reply| reply["base"].as_str().map(normalize_lines))
+            });
+            let base = match request.await {
+                Ok(base) => base,
+                Err(error) => {
+                    log::debug!("Unable to load the SVN base revision: {}", error.message);
+                    return;
+                }
+            };
             let changed = state
                 .read_with(cx, |state, _| state.base.as_deref() != base.as_deref())
                 .unwrap_or(false);
@@ -378,13 +410,9 @@ impl FileHistory {
         self.recalculate.take();
         let buffer = self.buffer.read(cx);
         let text = buffer.text_snapshot();
-        let base = text
-            .text_for_range(0..text.len())
-            .collect::<String>()
-            .into();
         let id = buffer.remote_id();
         self.base = None;
-        let task = self
+        let diff = self
             .editor
             .update(cx, |editor, cx| {
                 editor.set_diff_hunk_renderer(None, cx);
@@ -393,14 +421,23 @@ impl FileHistory {
                     .read(cx)
                     .diff_for(id)
                     .filter(|diff| diff.entity_id() == installed_diff)
-                    .map(|diff| {
-                        diff.update(cx, |diff, cx| diff.set_base_text(Some(base), text, cx))
-                    })
             })
             .ok()
             .flatten();
-        if let Some(task) = task {
-            task.detach();
+        if let Some(diff) = diff {
+            let base =
+                cx.background_spawn({
+                    let text = text.clone();
+                    async move {
+                        Arc::<str>::from(text.text_for_range(0..text.len()).collect::<String>())
+                    }
+                });
+            cx.spawn(async move |_, cx| {
+                let base = base.await;
+                diff.update(cx, |diff, cx| diff.set_base_text(Some(base), text, cx))
+                    .await;
+            })
+            .detach();
         }
     }
 
@@ -413,7 +450,7 @@ impl FileHistory {
         if was_attached {
             self.editor
                 .update(cx, |editor, cx| {
-                    editor.set_external_blame_loader(None, window, cx);
+                    editor.set_external_blame_provider(None, window, cx);
                 })
                 .ok();
         }
@@ -432,66 +469,115 @@ impl FileHistory {
             return;
         }
         let panel = self.panel.clone();
-        let Ok(params) = panel.read_with(cx, |panel, _| {
-            panel.repository_params(
+        let provider = self.provider.clone();
+        let Ok((params, credentials)) = panel.read_with(cx, |panel, _| {
+            let params = panel.repository_params(
                 &source.root,
                 json!({
                     "operation": "blame", "path": source.path, "editor": true,
                 }),
-            )
+            );
+            let credentials = (!user_triggered)
+                .then(|| panel.request_credentials("read", &params))
+                .flatten();
+            (params, credentials)
         }) else {
             return;
         };
         let task = cx.spawn_in(window, async move |state, cx| {
-            let id = source.client.next_id();
-            let reply = if user_triggered {
-                authentication::request(
-                    &source.client,
-                    id,
-                    "read",
-                    params,
-                    &panel,
-                    |panel, cx| {
-                        state
-                            .read_with(cx, |state, cx| {
-                                panel.provider.as_ref() == Some(&state.provider)
-                                    && state.source.as_ref().is_some_and(|current| {
-                                        current.root == source.root && current.path == source.path
-                                    })
-                                    && state
-                                        .editor
-                                        .read_with(cx, |editor, _| {
-                                            editor.git_blame_inline_enabled()
-                                                || editor.show_git_blame_gutter()
-                                        })
-                                        .unwrap_or(false)
-                                    && panel
-                                        .workspace
-                                        .read_with(cx, |workspace, cx| {
-                                            workspace.active_item(cx).is_some_and(|item| {
-                                                item.item_id() == state.editor.entity_id()
-                                            })
-                                        })
-                                        .unwrap_or(false)
-                            })
-                            .unwrap_or(false)
-                    },
-                    cx,
-                )
-                .await
-            } else {
+            if !user_triggered {
                 cx.background_executor()
                     .timer(Duration::from_millis(100))
                     .await;
-                source.client.request(id, "read", params).await
+            }
+            let reply = match editor_client(&panel, &provider, cx).await {
+                Ok(client) if user_triggered => {
+                    authentication::request(
+                        &client,
+                        client.next_id(),
+                        "read",
+                        params,
+                        &panel,
+                        |panel, cx| {
+                            state
+                                .read_with(cx, |state, cx| {
+                                    panel.provider.as_ref() == Some(&state.provider)
+                                        && state.source.as_ref().is_some_and(|current| {
+                                            current.root == source.root
+                                                && current.path == source.path
+                                        })
+                                        && state
+                                            .editor
+                                            .read_with(cx, |editor, _| {
+                                                editor.git_blame_inline_enabled()
+                                                    || editor.show_git_blame_gutter()
+                                            })
+                                            .unwrap_or(false)
+                                        && panel
+                                            .workspace
+                                            .read_with(cx, |workspace, cx| {
+                                                workspace.active_item(cx).is_some_and(|item| {
+                                                    item.item_id() == state.editor.entity_id()
+                                                })
+                                            })
+                                            .unwrap_or(false)
+                                })
+                                .unwrap_or(false)
+                        },
+                        cx,
+                    )
+                    .await
+                }
+                Ok(client) => {
+                    client
+                        .request_with_credentials(
+                            client.next_id(),
+                            "read",
+                            params,
+                            credentials.as_ref(),
+                        )
+                        .await
+                }
+                Err(error) => Err(error),
+            };
+            let reply = match reply {
+                Ok(mut reply) => {
+                    let Ok((snapshot, path)) = state.read_with(cx, |state, cx| {
+                        (state.buffer.read(cx).text_snapshot(), state.path.clone())
+                    }) else {
+                        return;
+                    };
+                    let version = snapshot.version().clone();
+                    let blame = reply.get_mut("blame").map(Value::take).unwrap_or_default();
+                    let entries = cx
+                        .background_spawn(async move {
+                            let data = serde_json::from_value::<BlameData>(blame).log_err()?;
+                            let content = normalize_lines(&data.content);
+                            if !snapshot
+                                .text_for_range(0..snapshot.len())
+                                .flat_map(str::bytes)
+                                .eq(content.bytes())
+                            {
+                                return None;
+                            }
+                            let last_row = snapshot.max_point().row;
+                            Some(
+                                data.lines
+                                    .into_iter()
+                                    .filter_map(|line| line.into_entry(&path, last_row))
+                                    .collect::<Vec<_>>(),
+                            )
+                        })
+                        .await;
+                    Ok(entries.map(|entries| (version, entries)))
+                }
+                Err(error) => Err(error),
             };
             state
                 .update_in(cx, |state, window, cx| {
                     state.read_blame = None;
-                    let data = match reply {
-                        Ok(reply) => {
-                            serde_json::from_value::<BlameData>(reply["blame"].clone()).ok()
-                        }
+                    let entries = match reply {
+                        Ok(entries) => entries,
                         Err(error) => {
                             if user_triggered && error.kind != "cancelled" {
                                 let message = error.message;
@@ -513,23 +599,12 @@ impl FileHistory {
                             return;
                         }
                     };
-                    let Some(data) = data else {
+                    let Some((version, entries)) = entries else {
                         return;
                     };
-                    let snapshot = state.buffer.read(cx).text_snapshot();
-                    if normalize_lines(&data.content).as_ref()
-                        != snapshot
-                            .text_for_range(0..snapshot.len())
-                            .collect::<String>()
-                    {
+                    if state.buffer.read(cx).version() != version {
                         return;
                     }
-                    let last_row = snapshot.max_point().row;
-                    let entries = data
-                        .lines
-                        .into_iter()
-                        .filter_map(|line| line.into_entry(&state.path, last_row))
-                        .collect::<Vec<_>>();
                     let buffer = state.buffer.clone();
                     state
                         .editor

@@ -244,13 +244,16 @@ impl GitBlame {
         let buffer_edits = buffer.update(cx, |buffer, _| buffer.subscribe());
         let entries = build_blame_entry_sum_tree(entries, snapshot.max_point().row);
         let mut buffers = HashMap::default();
-        buffers.insert(snapshot.remote_id(), GitBlameBuffer {
-            entries,
-            buffer_snapshot: snapshot,
-            buffer_edits,
-            commit_details: Default::default(),
-            commit_tag_names: Default::default(),
-        });
+        buffers.insert(
+            snapshot.remote_id(),
+            GitBlameBuffer {
+                entries,
+                buffer_snapshot: snapshot,
+                buffer_edits,
+                commit_details: Default::default(),
+                commit_tag_names: Default::default(),
+            },
+        );
         Self {
             project,
             multi_buffer: multi_buffer.downgrade(),
@@ -397,7 +400,7 @@ impl GitBlame {
     }
 
     pub fn is_static(&self) -> bool {
-        !matches!(self.kind, GitBlameKind::Live)
+        matches!(self.kind, GitBlameKind::Static { .. })
     }
 
     pub fn highlighted_sha(&self) -> Option<Oid> {
@@ -649,7 +652,7 @@ impl GitBlame {
 
     #[ztracing::instrument(skip_all)]
     fn generate(&mut self, cx: &mut Context<Self>) {
-        if self.is_static() {
+        if !matches!(self.kind, GitBlameKind::Live) {
             return;
         }
         if !self.focused {

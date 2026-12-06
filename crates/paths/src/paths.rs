@@ -18,34 +18,73 @@ pub const EDITORCONFIG_NAME: &str = ".editorconfig";
 /// Forks should change this to avoid colliding with Zed's user data.
 pub const APP_NAME: &str = "Wu Plus";
 
-/// Lowercased form of [`APP_NAME`], for use in XDG-style paths on
-/// Linux/FreeBSD and the `~/.config` fallback.
-pub const APP_NAME_LOWERCASE: &str = {
-    assert!(!APP_NAME.is_empty(), "APP_NAME must not be empty");
-    assert!(APP_NAME.as_bytes().is_ascii(), "APP_NAME must be ASCII");
-    const BYTES: [u8; APP_NAME.len()] = {
-        let mut bytes = [0u8; APP_NAME.len()];
-        let mut i = 0;
-        while i < APP_NAME.len() {
-            assert!(
-                APP_NAME.as_bytes()[i] != b'/' && APP_NAME.as_bytes()[i] != b'\\',
-                "APP_NAME must not contain path separators",
-            );
-            assert!(
-                APP_NAME.as_bytes()[i] >= 0x20,
-                "APP_NAME must not contain control characters"
-            );
-            bytes[i] = APP_NAME.as_bytes()[i];
-            i += 1;
+const XDG_APP_DIRECTORY: &str = "wu-plus";
+const LEGACY_XDG_APP_DIRECTORY: &str = "wu plus";
+
+struct XdgPaths {
+    config: PathBuf,
+    data: PathBuf,
+    state: PathBuf,
+    cache: PathBuf,
+}
+
+impl XdgPaths {
+    fn resolve(parents: [PathBuf; 4]) -> Self {
+        let directories = parents.map(|parent| {
+            let current = parent.join(XDG_APP_DIRECTORY);
+            let legacy = parent.join(LEGACY_XDG_APP_DIRECTORY);
+            let existing = if current.is_dir() {
+                Some(XDG_APP_DIRECTORY)
+            } else if legacy.is_dir() {
+                Some(LEGACY_XDG_APP_DIRECTORY)
+            } else {
+                None
+            };
+            (parent, existing)
+        });
+        // Keep existing locations readable even if an earlier build already
+        // created both directory names. New directories follow the profile in use.
+        let default = if directories
+            .iter()
+            .any(|(_, existing)| *existing == Some(LEGACY_XDG_APP_DIRECTORY))
+        {
+            LEGACY_XDG_APP_DIRECTORY
+        } else {
+            XDG_APP_DIRECTORY
+        };
+        let [config, data, state, cache] =
+            directories.map(|(parent, existing)| parent.join(existing.unwrap_or(default)));
+        Self {
+            config,
+            data,
+            state,
+            cache,
         }
-        bytes.make_ascii_lowercase();
-        bytes
-    };
-    match std::str::from_utf8(&BYTES) {
-        Ok(s) => s,
-        Err(_) => unreachable!(),
     }
-};
+}
+
+fn xdg_paths() -> &'static XdgPaths {
+    fn parent(flatpak_variable: &str, default: fn() -> Option<PathBuf>, fallback: &str) -> PathBuf {
+        env::var_os(flatpak_variable)
+            .map(PathBuf::from)
+            .or_else(default)
+            .unwrap_or_else(|| home_dir().join(fallback))
+    }
+
+    static XDG_PATHS: OnceLock<XdgPaths> = OnceLock::new();
+    XDG_PATHS.get_or_init(|| {
+        XdgPaths::resolve([
+            parent("FLATPAK_XDG_CONFIG_HOME", dirs::config_dir, ".config"),
+            parent(
+                "FLATPAK_XDG_DATA_HOME",
+                dirs::data_local_dir,
+                ".local/share",
+            ),
+            parent("FLATPAK_XDG_STATE_HOME", dirs::state_dir, ".local/state"),
+            parent("FLATPAK_XDG_CACHE_HOME", dirs::cache_dir, ".cache"),
+        ])
+    })
+}
 
 /// A custom data directory override, set only by `set_custom_data_dir`.
 /// This is used to override the default data directory location.
@@ -161,14 +200,9 @@ pub fn config_dir() -> &'static PathBuf {
                 .expect("failed to determine RoamingAppData directory")
                 .join(APP_NAME)
         } else if cfg!(any(target_os = "linux", target_os = "freebsd")) {
-            if let Ok(flatpak_xdg_config) = std::env::var("FLATPAK_XDG_CONFIG_HOME") {
-                flatpak_xdg_config.into()
-            } else {
-                dirs::config_dir().expect("failed to determine XDG_CONFIG_HOME directory")
-            }
-            .join(APP_NAME_LOWERCASE)
+            xdg_paths().config.clone()
         } else {
-            home_dir().join(".config").join(APP_NAME_LOWERCASE)
+            home_dir().join(".config").join(XDG_APP_DIRECTORY)
         }
     })
 }
@@ -183,12 +217,7 @@ pub fn data_dir() -> &'static PathBuf {
             let dir = support.canonicalize().unwrap_or(support).join(APP_NAME);
             dir.canonicalize().unwrap_or(dir)
         } else if cfg!(any(target_os = "linux", target_os = "freebsd")) {
-            if let Ok(flatpak_xdg_data) = std::env::var("FLATPAK_XDG_DATA_HOME") {
-                flatpak_xdg_data.into()
-            } else {
-                dirs::data_local_dir().expect("failed to determine XDG_DATA_HOME directory")
-            }
-            .join(APP_NAME_LOWERCASE)
+            xdg_paths().data.clone()
         } else if cfg!(target_os = "windows") {
             dirs::data_local_dir()
                 .expect("failed to determine LocalAppData directory")
@@ -207,12 +236,7 @@ pub fn state_dir() -> &'static PathBuf {
         }
 
         if cfg!(any(target_os = "linux", target_os = "freebsd")) {
-            return if let Ok(flatpak_xdg_state) = std::env::var("FLATPAK_XDG_STATE_HOME") {
-                flatpak_xdg_state.into()
-            } else {
-                dirs::state_dir().expect("failed to determine XDG_STATE_HOME directory")
-            }
-            .join(APP_NAME_LOWERCASE);
+            return xdg_paths().state.clone();
         } else {
             // Windows
             return dirs::data_local_dir()
@@ -237,15 +261,10 @@ pub fn temp_dir() -> &'static PathBuf {
         }
 
         if cfg!(any(target_os = "linux", target_os = "freebsd")) {
-            return if let Ok(flatpak_xdg_cache) = std::env::var("FLATPAK_XDG_CACHE_HOME") {
-                flatpak_xdg_cache.into()
-            } else {
-                dirs::cache_dir().expect("failed to determine XDG_CACHE_HOME directory")
-            }
-            .join(APP_NAME_LOWERCASE);
+            return xdg_paths().cache.clone();
         }
 
-        home_dir().join(".cache").join(APP_NAME_LOWERCASE)
+        home_dir().join(".cache").join(XDG_APP_DIRECTORY)
     })
 }
 
@@ -357,9 +376,15 @@ pub fn agents_file() -> &'static PathBuf {
 #[cfg(target_os = "windows")]
 pub const GLOBAL_AGENTS_FILE_DISPLAY: &str =
     const_format::concatcp!("%APPDATA%\\", APP_NAME, "\\AGENTS.md");
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
+pub const GLOBAL_AGENTS_FILE_DISPLAY: &str = const_format::concatcp!(
+    "~/Library/Application Support/",
+    APP_NAME,
+    "/config/AGENTS.md"
+);
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 pub const GLOBAL_AGENTS_FILE_DISPLAY: &str =
-    const_format::concatcp!("~/.config/", APP_NAME_LOWERCASE, "/AGENTS.md");
+    const_format::concatcp!("~/.config/", XDG_APP_DIRECTORY, "/AGENTS.md");
 
 /// Returns the path to the extensions directory.
 ///
@@ -693,10 +718,11 @@ pub fn global_gitignore_path() -> Option<PathBuf> {
         .clone()
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn macos_default_keeps_the_wu_plus_profile_layout() {
         assert_eq!(custom_data_dir(), None);
@@ -710,5 +736,36 @@ mod tests {
             macos_data_dir_instance_hash(),
             hash_data_dir(&profile.with_file_name("Wu"))
         );
+    }
+
+    #[test]
+    fn new_xdg_profile_uses_the_same_name_for_all_directories() -> anyhow::Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let parents = ["config", "data", "state", "cache"].map(|name| temporary.path().join(name));
+        let paths = XdgPaths::resolve(parents.clone());
+        assert_eq!(
+            [paths.config, paths.data, paths.state, paths.cache],
+            parents.map(|parent| parent.join(XDG_APP_DIRECTORY))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn existing_xdg_profile_keeps_its_data_and_supplies_defaults_for_new_directories()
+    -> anyhow::Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let [config, data, state, cache] =
+            ["config", "data", "state", "cache"].map(|name| temporary.path().join(name));
+        let legacy_config = config.join(LEGACY_XDG_APP_DIRECTORY);
+        std::fs::create_dir_all(&legacy_config)?;
+        let existing_data = data.join(XDG_APP_DIRECTORY);
+        std::fs::create_dir_all(&existing_data)?;
+
+        let paths = XdgPaths::resolve([config, data, state.clone(), cache.clone()]);
+        assert_eq!(paths.config, legacy_config);
+        assert_eq!(paths.data, existing_data);
+        assert_eq!(paths.state, state.join(LEGACY_XDG_APP_DIRECTORY));
+        assert_eq!(paths.cache, cache.join(LEGACY_XDG_APP_DIRECTORY));
+        Ok(())
     }
 }

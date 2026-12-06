@@ -23,7 +23,7 @@ simplelog.workspace = true
 scopeguard = "1.2"
 windows.workspace = true
 
-[target.'cfg(target_os = "windows")'.dev-dependencies]
+[dev-dependencies]
 tempfile.workspace = true
 
 [build-dependencies]

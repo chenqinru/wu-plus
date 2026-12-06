@@ -5,6 +5,12 @@ use collections::HashMap;
 pub use ipc_channel::ipc;
 use serde::{Deserialize, Serialize};
 
+pub fn strip_wu_url_prefix(url: &str) -> Option<&str> {
+    ["wu-plus://", "wu-plus-dev://", "wu://"]
+        .into_iter()
+        .find_map(|prefix| url.strip_prefix(prefix))
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct IpcHandshake {
     pub requests: ipc::IpcSender<CliRequest>,

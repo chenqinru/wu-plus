@@ -23,6 +23,7 @@ pub(super) enum Kind {
 
 pub(super) struct Form {
     panel: WeakEntity<SvnPanel>,
+    focus: FocusHandle,
     root: Option<PathBuf>,
     working_copy_url: Option<String>,
     kind: Kind,
@@ -34,11 +35,16 @@ pub(super) struct Form {
     with_externals: bool,
     advanced: bool,
     choosing_directory: bool,
+    validating_paths: Option<Task<()>>,
     authentication: Option<(Entity<authentication::CredentialsModal>, Subscription)>,
     preview: Option<Entity<Editor>>,
 }
 
 impl Kind {
+    fn requires_files(self) -> bool {
+        matches!(self, Self::Lock | Self::Changelist)
+    }
+
     pub(super) fn label(self) -> SharedString {
         match self {
             Self::Checkout => t!("SVN Checkout"),
@@ -98,9 +104,6 @@ impl Kind {
 
 impl SvnPanel {
     pub(super) fn start_form(&mut self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || (kind != Kind::Checkout && self.repo().is_none()) {
-            return;
-        }
         let path = self.read_path(cx);
         self.start_form_for(kind, path, false, window, cx);
     }
@@ -113,7 +116,11 @@ impl SvnPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.busy || (kind != Kind::Checkout && self.repo().is_none()) {
+        if self.busy
+            || self.confirmation_pending
+            || (kind != Kind::Checkout && self.repo().is_none())
+            || (kind != Kind::Credentials && !self.has_provider_connection())
+        {
             return;
         }
         let mut paths = match kind {
@@ -130,24 +137,23 @@ impl SvnPanel {
             _ if path != "." => vec![path.clone()],
             _ => Vec::new(),
         };
-        if matches!(kind, Kind::Lock | Kind::Changelist) {
+        if kind.requires_files() {
             if let Some(repo) = self.repo() {
-                paths.retain(|path| {
-                    let local_file = repo.copy.root.join(path);
-                    local_file.is_file()
-                        && repo
-                            .entries
-                            .iter()
-                            .find(|entry| &entry.path == path)
-                            .is_none_or(|entry| {
-                                !entry.file_external
-                                    && !entry.conflicted()
-                                    && !matches!(
-                                        entry.item.as_str(),
-                                        "added" | "deleted" | "ignored" | "unversioned"
-                                    )
-                            })
-                });
+                let unavailable = repo
+                    .entries
+                    .iter()
+                    .filter(|entry| {
+                        entry.is_dir
+                            || entry.file_external
+                            || entry.conflicted()
+                            || matches!(
+                                entry.item.as_str(),
+                                "added" | "deleted" | "ignored" | "unversioned"
+                            )
+                    })
+                    .map(|entry| entry.path.as_str())
+                    .collect::<BTreeSet<_>>();
+                paths.retain(|path| !unavailable.contains(path.as_str()));
             }
             if paths.is_empty() {
                 self.show_status(t!("Select at least one path."), true, cx);
@@ -202,8 +208,29 @@ impl SvnPanel {
                         if let Some(panel) = panel.upgrade() {
                             cx.observe(&panel, |_, _, cx| cx.notify()).detach();
                         }
+                        let validating_paths =
+                            root.clone().filter(|_| kind.requires_files()).map(|root| {
+                                let mut paths = paths.clone();
+                                let check = cx.background_spawn(async move {
+                                    paths.retain(|path| root.join(path).is_file());
+                                    paths
+                                });
+                                cx.spawn(async move |form: WeakEntity<Form>, cx| {
+                                    let paths = check.await;
+                                    form.update(cx, |form, cx| {
+                                        form.validating_paths = None;
+                                        form.paths = paths;
+                                        if form.paths.is_empty() {
+                                            form.error = Some(t!("Select at least one path."));
+                                        }
+                                        cx.notify();
+                                    })
+                                    .ok();
+                                })
+                            });
                         Form {
                             panel,
+                            focus: cx.focus_handle(),
                             root,
                             working_copy_url,
                             kind,
@@ -215,6 +242,7 @@ impl SvnPanel {
                             with_externals: kind == Kind::Checkout,
                             advanced: false,
                             choosing_directory: false,
+                            validating_paths,
                             authentication: None,
                             preview: None,
                         }
@@ -231,9 +259,7 @@ impl Focusable for Form {
             || {
                 self.fields
                     .first()
-                    .expect("parameter form has an editor")
-                    .1
-                    .focus_handle(cx)
+                    .map_or_else(|| self.focus.clone(), |(_, editor)| editor.focus_handle(cx))
             },
             |(modal, _)| modal.focus_handle(cx),
         )
@@ -244,6 +270,16 @@ impl EventEmitter<DismissEvent> for Form {}
 impl ModalView for Form {}
 
 impl Form {
+    fn submit_disabled(&self, cx: &App) -> bool {
+        self.choosing_directory
+            || self.validating_paths.is_some()
+            || (self.kind.requires_files() && self.paths.is_empty())
+            || self
+                .panel
+                .read_with(cx, |panel, _| panel.busy || panel.confirmation_pending)
+                .unwrap_or(true)
+    }
+
     pub(super) fn show_authentication(
         &mut self,
         modal: Entity<authentication::CredentialsModal>,
@@ -286,12 +322,7 @@ impl Form {
     }
 
     fn submit(&mut self, alternate: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.choosing_directory
-            || self
-                .panel
-                .read_with(cx, |panel, _| panel.busy)
-                .unwrap_or(true)
-        {
+        if self.submit_disabled(cx) {
             return;
         }
         self.missing_field = None;
@@ -324,7 +355,9 @@ impl Form {
                     .as_str()
                     .is_none_or(|value| value.trim().is_empty())
         }) {
-            self.fields[index].1.focus_handle(cx).focus(window, cx);
+            if let Some((_, field)) = self.fields.get(index) {
+                field.focus_handle(cx).focus(window, cx);
+            }
             self.missing_field = Some(index);
             cx.notify();
             return;
@@ -335,7 +368,7 @@ impl Form {
         }
         if kind == Kind::Checkout {
             let Some(name) = params["url"].as_str().and_then(checkout_name) else {
-                self.fields[0].1.focus_handle(cx).focus(window, cx);
+                self.focus_handle(cx).focus(window, cx);
                 self.error = Some(t!(
                     "Enter a valid SVN URL without embedded credentials. Percent-encode spaces."
                 ));
@@ -382,6 +415,9 @@ impl Form {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.submit_disabled(cx) {
+            return;
+        }
         let kind = self.kind;
         let panel = self.panel.clone();
         let root = self.root.clone();
@@ -393,6 +429,7 @@ impl Form {
             panel
                 .update(cx, |panel, cx| {
                     if panel.busy
+                        || panel.confirmation_pending
                         || (kind != Kind::Checkout
                             && (panel.selected_root != root
                                 || panel.repo().map(|repo| &repo.copy.url)
@@ -503,17 +540,14 @@ impl Render for Form {
         let merge = self.kind == Kind::Merge;
         let checkout = self.kind == Kind::Checkout;
         let show_externals = (checkout && self.advanced) || self.kind == Kind::Update;
-        let disabled = self.choosing_directory
-            || self
-                .panel
-                .read_with(cx, |panel, _| panel.busy)
-                .unwrap_or(true);
+        let disabled = self.submit_disabled(cx);
         let mut selected = self.paths.iter().take(6).cloned().collect::<Vec<_>>();
         if self.paths.len() > selected.len() {
             selected.push(format!("… (+{})", self.paths.len() - selected.len()));
         }
         let selected = selected.join("\n");
         v_flex()
+            .track_focus(&self.focus)
             .key_context("menu")
             .elevation_3(cx)
             .w(rems(34.))

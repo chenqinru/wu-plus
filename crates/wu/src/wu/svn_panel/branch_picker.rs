@@ -262,30 +262,34 @@ impl picker::PickerDelegate for Delegate {
         self.dismissed(window, cx);
         if url != current_url {
             window.defer(cx, move |window, cx| {
-                let _ = panel.update(cx, |panel, cx| {
-                    if panel.busy
-                        || !panel.repo().is_some_and(|repo| {
-                            repo.copy.root == root && repo.copy.url == current_url
-                        })
-                    {
-                        return;
-                    }
-                    panel.confirm(
-                        form::Kind::Switch.label(),
-                        format!("{}\n{url}", root.display()),
-                        "write",
-                        json!({"operation":"switch","url":url}),
-                        Output::Change,
-                        window,
-                        cx,
-                    );
-                });
+                panel
+                    .update(cx, |panel, cx| {
+                        if panel.busy
+                            || !panel.repo().is_some_and(|repo| {
+                                repo.copy.root == root && repo.copy.url == current_url
+                            })
+                        {
+                            return;
+                        }
+                        panel.confirm(
+                            form::Kind::Switch.label(),
+                            format!("{}\n{url}", root.display()),
+                            "write",
+                            json!({"operation":"switch","url":url}),
+                            Output::Change,
+                            window,
+                            cx,
+                        );
+                    })
+                    .log_err();
             });
         }
     }
 
     fn dismissed(&mut self, _: &mut Window, cx: &mut Context<picker::Picker<Self>>) {
-        let _ = self.parent.update(cx, |_, cx| cx.emit(gpui::DismissEvent));
+        self.parent
+            .update(cx, |_, cx| cx.emit(gpui::DismissEvent))
+            .log_err();
     }
 
     fn render_match(
@@ -345,16 +349,20 @@ impl picker::PickerDelegate for Delegate {
                 .label_size(LabelSize::Small)
                 .tooltip(Tooltip::text(form::Kind::Switch.label()))
                 .on_click(move |_, window, cx| {
-                    let _ = parent.update(cx, |_, cx| cx.emit(gpui::DismissEvent));
+                    parent
+                        .update(cx, |_, cx| cx.emit(gpui::DismissEvent))
+                        .log_err();
                     window.defer(cx, {
                         let panel = panel.clone();
                         let root = root.clone();
                         move |window, cx| {
-                            let _ = panel.update(cx, |panel, cx| {
-                                if panel.selected_root.as_ref() == Some(&root) {
-                                    panel.start_form(form::Kind::Switch, window, cx);
-                                }
-                            });
+                            panel
+                                .update(cx, |panel, cx| {
+                                    if panel.selected_root.as_ref() == Some(&root) {
+                                        panel.start_form(form::Kind::Switch, window, cx);
+                                    }
+                                })
+                                .log_err();
                         }
                     });
                 })

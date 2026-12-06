@@ -2,7 +2,7 @@ use crate::handle_open_request;
 use crate::restore_or_create_workspace;
 use anyhow::{Context as _, Result, anyhow};
 use cli::{CliRequest, CliResponse, CliResponseSink};
-use cli::{IpcHandshake, ipc};
+use cli::{IpcHandshake, ipc, strip_wu_url_prefix};
 use db::kvp::KeyValueStore;
 use editor::Editor;
 use fs::Fs;
@@ -141,10 +141,7 @@ impl OpenRequest {
                 });
             } else if let Some(file) = url.strip_prefix("file://") {
                 this.parse_file_path(file)
-            } else if let Some(path) = url
-                .strip_prefix("wu-plus://")
-                .or_else(|| url.strip_prefix("wu://"))
-            {
+            } else if let Some(path) = strip_wu_url_prefix(&url) {
                 this.parse_app_url(path, cx)?;
             } else if url.starts_with("ssh://") {
                 this.parse_ssh_file_path(&url, cx)?
@@ -1434,6 +1431,9 @@ mod tests {
             "wu-plus://",
             "wu-plus://open",
             "wu-plus://open/",
+            "wu-plus-dev://",
+            "wu-plus-dev://open",
+            "wu-plus-dev://open/",
         ] {
             let request = cx.update(|cx| {
                 OpenRequest::parse(

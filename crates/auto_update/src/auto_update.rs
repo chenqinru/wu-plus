@@ -6,14 +6,12 @@ use gpui::{
     App, AppContext as _, AsyncApp, BackgroundExecutor, Context, Entity, Global, PromptButton,
     Task, TaskExt, Window, actions,
 };
-use http_client::http::{StatusCode, header::RETRY_AFTER};
 use http_client::{HttpClient, HttpClientWithUrl};
 use i18n::t;
 use paths::remote_servers_dir;
 use release_channel::ReleaseChannel;
 pub use release_channel::WuPlusVersion;
 use semver::Version;
-use serde::Deserialize;
 use settings::{RegisterSetting, Settings, SettingsStore};
 use sha2::{Digest, Sha256};
 use smol::fs::File;
@@ -35,6 +33,10 @@ use std::{
 };
 use util::command::new_command;
 use workspace::Workspace;
+
+mod wu_plus;
+
+use wu_plus::ReleaseAsset;
 
 const SHOULD_SHOW_UPDATE_NOTIFICATION_KEY: &str = "auto-updater-should-show-updated-notification";
 
@@ -88,11 +90,7 @@ impl UpdateLock {
     }
 }
 
-fn verify_digest(hasher: Sha256, expected_digest: Option<&str>, url: &str) -> Result<()> {
-    let Some(expected_digest) = expected_digest else {
-        log::warn!("no digest published for {url}, skipping download verification");
-        return Ok(());
-    };
+fn verify_digest(hasher: Sha256, expected_digest: &str, url: &str) -> Result<()> {
     let actual_digest = format!("{:x}", hasher.finalize());
     anyhow::ensure!(
         actual_digest.eq_ignore_ascii_case(expected_digest),
@@ -227,104 +225,6 @@ pub struct AutoUpdater {
     dismissed_status: Option<AutoUpdateStatus>,
 }
 
-#[derive(Debug)]
-struct ReleaseAsset {
-    version: WuPlusVersion,
-    url: String,
-    /// Hex SHA-256 of the asset, when the release publishes one.
-    digest: Option<String>,
-}
-
-const WU_PLUS_RELEASES_API_URL: &str = "https://api.github.com/repos/chenqinru/wu-plus/releases";
-const WU_PLUS_RELEASES_URL: &str = "https://github.com/chenqinru/wu-plus/releases";
-const WU_PLUS_TAG_PREFIX: &str = "wu-plus-v";
-
-#[derive(Deserialize)]
-struct GitHubRelease {
-    tag_name: String,
-    assets: Vec<GitHubReleaseAsset>,
-}
-
-#[derive(Deserialize)]
-struct GitHubReleaseAsset {
-    name: String,
-    browser_download_url: String,
-    #[serde(default)]
-    digest: Option<String>,
-}
-
-fn github_asset_name(asset: &str, os: &str, arch: &str) -> Result<String> {
-    match (asset, os) {
-        ("zed", "macos") => Ok(format!("Wu-Plus-{arch}.dmg")),
-        ("zed", "linux") => Ok(format!("wu-plus-linux-{arch}.tar.gz")),
-        ("zed", "windows") => Ok(format!("Wu-Plus-{arch}.exe")),
-        ("wu-remote-server", _) => Ok(format!("wu-remote-server-{os}-{arch}.gz")),
-        _ => anyhow::bail!("no release asset for {asset} on {os}"),
-    }
-}
-
-async fn read_release_metadata(client: &HttpClientWithUrl, url: &str) -> Result<String> {
-    const MAX_METADATA_BYTES: u64 = 64 * 1024;
-
-    let mut response = client.get(url, Default::default(), true).await?;
-    anyhow::ensure!(
-        response.status().is_success(),
-        "failed to fetch release metadata from {url}: {}",
-        response.status()
-    );
-    let mut metadata = String::new();
-    response
-        .body_mut()
-        .take(MAX_METADATA_BYTES + 1)
-        .read_to_string(&mut metadata)
-        .await?;
-    anyhow::ensure!(
-        metadata.len() as u64 <= MAX_METADATA_BYTES,
-        "release metadata is too large: {url}"
-    );
-    Ok(metadata)
-}
-
-async fn get_release_asset_from_checksums(
-    client: &HttpClientWithUrl,
-    version: Option<WuPlusVersion>,
-    asset_name: &str,
-) -> Result<ReleaseAsset> {
-    let version = match version {
-        Some(version) => version,
-        None => {
-            let url = format!("{WU_PLUS_RELEASES_URL}/latest/download/version.txt");
-            read_release_metadata(client, &url)
-                .await?
-                .trim()
-                .parse()
-                .context("invalid Wu Plus release version in version.txt")?
-        }
-    };
-    // Pin both the checksum and the download so a new release cannot change one independently.
-    let release_url = format!("{WU_PLUS_RELEASES_URL}/download/{WU_PLUS_TAG_PREFIX}{version}");
-    let checksums = read_release_metadata(client, &format!("{release_url}/SHA256SUMS")).await?;
-    let mut matches = checksums.lines().filter_map(|line| {
-        let (digest, name) = line.split_once([' ', '\t'])?;
-        let name = name.trim_start().trim_start_matches('*');
-        (name == asset_name).then_some(digest)
-    });
-    let digest = matches
-        .next()
-        .with_context(|| format!("release {version} has no checksum for {asset_name}"))?;
-    anyhow::ensure!(
-        digest.len() == 64
-            && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
-            && matches.next().is_none(),
-        "release {version} has an invalid checksum for {asset_name}"
-    );
-    Ok(ReleaseAsset {
-        version,
-        url: format!("{release_url}/{asset_name}"),
-        digest: Some(digest.to_owned()),
-    })
-}
-
 struct MacOsUnmounter<'a> {
     mount_path: PathBuf,
     background_executor: &'a BackgroundExecutor,
@@ -395,6 +295,14 @@ struct GlobalAutoUpdate(Option<Entity<AutoUpdater>>);
 impl Global for GlobalAutoUpdate {}
 
 pub fn init(client: Arc<Client>, cx: &mut App) {
+    #[cfg(target_os = "windows")]
+    cx.background_spawn(async {
+        if let Err(error) = cleanup_windows().await {
+            log::warn!("Could not clean up the previous update: {error:#}");
+        }
+    })
+    .detach();
+
     cx.observe_new(|workspace: &mut Workspace, _window, _cx| {
         workspace.register_action(|_, action, window, cx| check(action, window, cx));
 
@@ -478,10 +386,7 @@ pub fn release_notes_url(cx: &mut App) -> Option<String> {
         ReleaseChannel::Stable => {
             let auto_updater = AutoUpdater::get(cx)?;
             let auto_updater = auto_updater.read(cx);
-            let current_version = auto_updater.current_version;
-            format!(
-                "https://github.com/chenqinru/wu-plus/releases/tag/{WU_PLUS_TAG_PREFIX}{current_version}"
-            )
+            wu_plus::release_page(auto_updater.current_version)
         }
         ReleaseChannel::Dev => "https://github.com/chenqinru/wu-plus/commits/main/".to_string(),
     };
@@ -614,15 +519,6 @@ impl AutoUpdater {
         let poll_interval = POLL_INTERVAL;
 
         cx.spawn(async move |this, cx| {
-            if cfg!(target_os = "windows") {
-                use util::ResultExt;
-
-                cleanup_windows()
-                    .await
-                    .context("failed to cleanup old directories")
-                    .log_err();
-            }
-
             #[cfg(all(not(target_os = "windows"), not(test)))]
             cx.background_spawn(cleanup_stale_installer_dirs()).detach();
 
@@ -731,16 +627,8 @@ impl AutoUpdater {
         })?;
 
         set_status(&t!("Fetching remote server release"), cx);
-        let release = Self::get_release_asset(
-            &this,
-            release_channel,
-            version,
-            "wu-remote-server",
-            os,
-            arch,
-            cx,
-        )
-        .await?;
+        let release =
+            Self::get_release_asset(&this, version, "wu-remote-server", os, arch, cx).await?;
 
         let servers_dir = paths::remote_servers_dir();
         let channel_dir = servers_dir.join(release_channel.dev_name());
@@ -773,7 +661,7 @@ impl AutoUpdater {
     }
 
     pub async fn get_remote_server_release_url(
-        channel: ReleaseChannel,
+        _channel: ReleaseChannel,
         version: Option<Version>,
         os: &str,
         arch: &str,
@@ -787,110 +675,38 @@ impl AutoUpdater {
         })?;
 
         let release =
-            Self::get_release_asset(&this, channel, version, "wu-remote-server", os, arch, cx)
-                .await?;
+            Self::get_release_asset(&this, version, "wu-remote-server", os, arch, cx).await?;
 
         Ok(Some(release.url))
     }
 
     async fn get_release_asset(
         this: &Entity<Self>,
-        _release_channel: ReleaseChannel,
         version: Option<Version>,
         asset: &str,
         os: &str,
         arch: &str,
         cx: &mut AsyncApp,
     ) -> Result<ReleaseAsset> {
-        let client = this.read_with(cx, |this, _| this.client.clone());
-        let http_client = client.http_client();
-
-        let asset_name = github_asset_name(asset, os, arch)?;
-        let version = version.as_ref().map(WuPlusVersion::from);
-        let url = match version {
-            Some(version) => {
-                format!("{WU_PLUS_RELEASES_API_URL}/tags/{WU_PLUS_TAG_PREFIX}{version}")
-            }
-            None => format!("{WU_PLUS_RELEASES_API_URL}/latest"),
-        };
-
-        let mut response = http_client
-            .get(url.as_str(), Default::default(), true)
-            .await?;
-        let status = response.status();
-        let rate_limit_headers = response.headers().contains_key(RETRY_AFTER)
-            || response
-                .headers()
-                .get("x-ratelimit-remaining")
-                .is_some_and(|remaining| remaining == "0");
-        let mut body = Vec::new();
-        response.body_mut().read_to_end(&mut body).await?;
-
-        if status == StatusCode::TOO_MANY_REQUESTS
-            || (status == StatusCode::FORBIDDEN
-                && (rate_limit_headers
-                    || String::from_utf8_lossy(&body)
-                        .to_ascii_lowercase()
-                        .contains("rate limit")))
-        {
-            log::info!("GitHub release API rate limited; checking published release metadata");
-            return get_release_asset_from_checksums(&http_client, version, &asset_name)
-                .await
-                .context("GitHub release API rate limited and release metadata fallback failed");
-        }
-
-        anyhow::ensure!(
-            status.is_success(),
-            "failed to fetch release: {:?}",
-            String::from_utf8_lossy(&body),
-        );
-
-        let release: GitHubRelease =
-            serde_json::from_slice(body.as_slice()).with_context(|| {
-                format!(
-                    "error deserializing release {:?}",
-                    String::from_utf8_lossy(&body),
-                )
-            })?;
-
-        let asset = release
-            .assets
-            .into_iter()
-            .find(|release_asset| release_asset.name == asset_name)
-            .with_context(|| {
-                format!(
-                    "release {} has no asset named {asset_name}",
-                    release.tag_name
-                )
-            })?;
-
-        Ok(ReleaseAsset {
-            version: release
-                .tag_name
-                .strip_prefix(WU_PLUS_TAG_PREFIX)
-                .with_context(|| format!("unexpected release tag {}", release.tag_name))?
-                .parse()
-                .with_context(|| format!("invalid release version in tag {}", release.tag_name))?,
-            url: asset.browser_download_url,
-            digest: asset.digest.map(|digest| {
-                digest
-                    .strip_prefix("sha256:")
-                    .map(str::to_owned)
-                    .unwrap_or(digest)
-            }),
-        })
+        let client = this.read_with(cx, |this, _| this.client.http_client());
+        wu_plus::get_release_asset(
+            &client,
+            version.as_ref().map(WuPlusVersion::from),
+            asset,
+            os,
+            arch,
+        )
+        .await
     }
 
     async fn update(this: Entity<Self>, cx: &mut AsyncApp) -> Result<()> {
-        let (client, installed_version, previous_status, release_channel) =
-            this.read_with(cx, |this, cx| {
-                (
-                    this.client.http_client(),
-                    this.current_version,
-                    this.status.clone(),
-                    ReleaseChannel::try_global(cx).unwrap_or(ReleaseChannel::Stable),
-                )
-            });
+        let (client, installed_version, previous_status) = this.read_with(cx, |this, _| {
+            (
+                this.client.http_client(),
+                this.current_version,
+                this.status.clone(),
+            )
+        });
 
         Self::check_dependencies()?;
 
@@ -903,7 +719,7 @@ impl AutoUpdater {
         });
 
         let fetched_release_data =
-            Self::get_release_asset(&this, release_channel, None, "zed", OS, ARCH, cx).await?;
+            Self::get_release_asset(&this, None, "zed", OS, ARCH, cx).await?;
         let newer_version = Self::check_if_fetched_version_is_newer(
             installed_version,
             fetched_release_data.version,
@@ -1156,7 +972,7 @@ async fn download_remote_server_binary(
         hasher.update(&buffer[..bytes_read]);
     }
     temp_file.flush().await?;
-    verify_digest(hasher, release.digest.as_deref(), &release.url)?;
+    verify_digest(hasher, &release.digest, &release.url)?;
     smol::fs::rename(&temp, &target_path).await?;
 
     Ok(())
@@ -1266,7 +1082,7 @@ async fn download_release(
         }
     }
     target_file.flush().await?;
-    verify_digest(hasher, release.digest.as_deref(), &release.url)?;
+    verify_digest(hasher, &release.digest, &release.url)?;
     if total_bytes.is_some() && last_reported_percent != Some(100) {
         on_progress(Some(1.0));
     }
@@ -1441,34 +1257,59 @@ async fn cleanup_stale_installer_dirs() {
     }
 }
 
+#[cfg(target_os = "windows")]
 async fn cleanup_windows() -> Result<()> {
     let parent = std::env::current_exe()?
         .parent()
         .context("No parent dir for Wu.exe")?
         .to_owned();
 
-    // keep in sync with crates/auto_update_helper/src/updater.rs. `updates` and
-    // `install` hold a staged update until the helper applies it, so only their
-    // empty leftovers are removed; `old` is safe to clear entirely.
-    for (directory_name, recursive) in [("updates", false), ("install", false), ("old", true)] {
-        let directory = parent.join(directory_name);
-        if smol::fs::metadata(&directory).await.is_err() {
-            continue;
-        }
-        let result = if recursive {
-            smol::fs::remove_dir_all(&directory).await
-        } else {
-            smol::fs::remove_dir(&directory).await
+    smol::unblock(move || {
+        use std::{fs, io, os::windows::fs::OpenOptionsExt};
+
+        // Setup and the helper hold this same lock while staging or applying an update.
+        let _lock = match fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(0)
+            .open(parent.join("tools/auto_update.lock"))
+        {
+            Ok(lock) => lock,
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound
+                    || matches!(error.raw_os_error(), Some(32 | 33)) =>
+            {
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
         };
-        match result {
-            Ok(()) => log::info!("removed leftover update directory {directory:?}"),
-            Err(error) => {
-                log::info!("left update directory {directory:?} in place: {error}")
+        let applied_marker = parent.join("old-applied");
+        let backup = parent.join("old");
+        if applied_marker.try_exists()? {
+            match fs::remove_dir_all(&backup) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error).with_context(|| format!("Could not remove {backup:?}"));
+                }
+            }
+            fs::remove_file(applied_marker)?;
+        } else {
+            // An empty directory from an interrupted rollback cannot contain a backup.
+            match fs::remove_dir(&backup) {
+                Ok(()) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+                    ) => {}
+                Err(error) => return Err(error.into()),
             }
         }
-    }
-
-    Ok(())
+        Ok(())
+    })
+    .await
 }
 
 async fn install_release_windows(downloaded_installer: &Path) -> Result<Option<PathBuf>> {
@@ -1493,7 +1334,8 @@ async fn install_release_windows(downloaded_installer: &Path) -> Result<Option<P
     Ok(Some(helper_path))
 }
 
-pub async fn finalize_auto_update_on_quit() {
+#[cfg(target_os = "windows")]
+async fn finalize_auto_update_on_quit() {
     let Some(installer_path) = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|p| p.join("updates")))
@@ -1509,10 +1351,12 @@ pub async fn finalize_auto_update_on_quit() {
             .map(|p| p.join("tools").join("auto_update_helper.exe"))
     {
         let mut command = util::command::new_command(helper);
-        command.arg("--launch");
-        command.arg("false");
-        if let Ok(mut cmd) = command.spawn() {
-            _ = cmd.status().await;
+        // The helper applies the update after Wu exits and releases its own executable.
+        command
+            .args(["--launch", "false"])
+            .env("WU_PLUS_UPDATE_WAIT_FOR_PID", std::process::id().to_string());
+        if let Err(error) = command.spawn() {
+            log::error!("Could not start the update helper: {error}");
         }
     }
 }
@@ -1521,7 +1365,7 @@ pub async fn finalize_auto_update_on_quit() {
 mod tests {
     use client::Client;
     use gpui::TestAppContext;
-    use http_client::{FakeHttpClient, Response};
+    use http_client::{FakeHttpClient, Response, http::StatusCode};
     use settings::default_settings;
     use std::{
         rc::Rc,
@@ -1531,6 +1375,7 @@ mod tests {
         },
     };
     use tempfile::tempdir;
+    use wu_plus::github_asset_name;
 
     #[ctor::ctor(unsafe)]
     fn init_logger() {
@@ -1611,6 +1456,8 @@ mod tests {
                             })
                             .to_string()
                         }
+                        "/chenqinru/wu-plus/releases/download/wu-plus-v0.100.0.9/SHA256SUMS" =>
+                            format!("{:x}  {}\n", Sha256::digest(payload.as_bytes()), github_asset_name("wu-remote-server", OS, ARCH)?),
                         "/chenqinru/wu-plus/releases/latest/download/version.txt" =>
                             "0.100.0.10\n".to_owned(),
                         "/chenqinru/wu-plus/releases/download/wu-plus-v0.100.0.10/SHA256SUMS" =>
@@ -1629,7 +1476,6 @@ mod tests {
 
         let remote_release = AutoUpdater::get_release_asset(
             &auto_updater,
-            ReleaseChannel::Stable,
             Some(Version::parse("0.100.0+stable.wu-plus.9.123").unwrap()),
             "wu-remote-server",
             OS,
@@ -1639,7 +1485,17 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(remote_release.version, installed_version);
-        assert_eq!(remote_release.url, "https://test.example/remote-server");
+        assert_eq!(
+            remote_release.url,
+            format!(
+                "https://github.com/chenqinru/wu-plus/releases/download/wu-plus-v{installed_version}/{}",
+                github_asset_name("wu-remote-server", OS, ARCH).unwrap()
+            )
+        );
+        assert_eq!(
+            remote_release.digest,
+            format!("{:x}", Sha256::digest(payload.as_bytes()))
+        );
 
         AutoUpdater::update(auto_updater.clone(), &mut cx.to_async())
             .await
@@ -1682,6 +1538,7 @@ mod tests {
 
         let body = vec![0u8; 20_000];
         let content_length = body.len();
+        let digest = format!("{:x}", Sha256::digest(&body));
 
         let client = FakeHttpClient::create(move |_req| {
             let body = body.clone();
@@ -1702,7 +1559,7 @@ mod tests {
         let release = ReleaseAsset {
             version: WuPlusVersion::new(1, 0, 0, 0),
             url: "https://test.example/download".to_string(),
-            digest: None,
+            digest,
         };
 
         let reported = Rc::new(std::cell::RefCell::new(Vec::<f32>::new()));
@@ -1752,6 +1609,7 @@ mod tests {
 
         let body = vec![0u8; 20_000];
         let content_length = body.len();
+        let digest = format!("{:x}", Sha256::digest(&body));
 
         let client = FakeHttpClient::create(move |_req| {
             let body = body.clone();
@@ -1763,7 +1621,7 @@ mod tests {
         let release = ReleaseAsset {
             version: WuPlusVersion::new(1, 0, 0, 0),
             url: "https://test.example/download".to_string(),
-            digest: None,
+            digest,
         };
 
         let reported = Rc::new(std::cell::RefCell::new(Vec::<Option<f32>>::new()));

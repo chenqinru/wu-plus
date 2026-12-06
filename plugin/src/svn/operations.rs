@@ -1,6 +1,10 @@
 use super::*;
 use std::collections::BTreeSet;
 
+const MAX_MESSAGE_BYTES: usize = 32 * 1024;
+const MAX_METADATA_NAME_BYTES: usize = 1024;
+const MAX_PROPERTY_VALUE_BYTES: usize = 4 * 1024 * 1024;
+
 #[derive(Deserialize)]
 pub(super) struct Write {
     root: Option<PathBuf>,
@@ -137,12 +141,26 @@ fn message(value: &str) -> Result<&str> {
     if value.trim().is_empty() {
         return Err(invalid("Enter a commit message."));
     }
-    if value.len() > 32 * 1024 || value.contains('\0') {
+    if value.len() > MAX_MESSAGE_BYTES || value.contains('\0') {
         return Err(invalid(
             "The commit message is too large or contains an invalid character.",
         ));
     }
     Ok(value)
+}
+
+fn invalid_metadata_name(value: &str) -> bool {
+    value.trim().is_empty()
+        || value.starts_with('-')
+        || value.len() > MAX_METADATA_NAME_BYTES
+        || value.chars().any(char::is_control)
+}
+
+fn invalid_multiline_text(value: &str, byte_limit: usize) -> bool {
+    value.len() > byte_limit
+        || value
+            .chars()
+            .any(|character| character.is_control() && !matches!(character, '\t' | '\r' | '\n'))
 }
 
 fn with_revision(mut args: Vec<OsString>, revision_value: Option<&str>) -> Result<Vec<OsString>> {
@@ -245,13 +263,26 @@ fn ensure_file_external_excluded(
     targets: &[OsString],
     cancellation: &Cancellation,
 ) -> Result<()> {
-    let changes = read::changes(copy, false, false, &Auth::default(), cancellation)?;
-    for external in changes.iter().filter(|entry| entry.file_external) {
-        let external_target = peg(file_target(&copy.root, &external.path)?);
-        if targets.contains(&external_target) {
+    for targets in targets.chunks(32) {
+        let output = command(
+            Some(&copy.root),
+            flags(&["status", "--xml", "--depth", "empty", "--ignore-externals"]),
+            targets.to_vec(),
+            &Auth::default(),
+            None,
+            cancellation,
+        )?;
+        let document = xml(&output)?;
+        if let Some(external) = document.descendants().find(|node| {
+            node.has_tag_name("entry")
+                && node.children().any(|status| {
+                    status.has_tag_name("wc-status")
+                        && status.attribute("file-external") == Some("true")
+                })
+        }) {
             return Err(invalid(format!(
                 "{} is an SVN file external.",
-                external.path
+                external.attribute("path").unwrap_or_default()
             )));
         }
     }
@@ -264,6 +295,43 @@ fn ensure_new_move_path(path: &Path) -> Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.into()),
     }
+}
+
+#[cfg(unix)]
+fn is_case_only_move(source: &Path, destination: &Path) -> Result<bool> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let (Some(parent), Some(source_name), Some(destination_name)) =
+        (source.parent(), source.file_name(), destination.file_name())
+    else {
+        return Ok(false);
+    };
+    if destination.parent() != Some(parent) || source_name == destination_name {
+        return Ok(false);
+    }
+    let destination_metadata = match destination.symlink_metadata() {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    let source_metadata = source.symlink_metadata()?;
+    if (source_metadata.dev(), source_metadata.ino())
+        != (destination_metadata.dev(), destination_metadata.ino())
+    {
+        return Ok(false);
+    }
+
+    // An alias of the same directory entry needs two moves. A separate hard
+    // link still counts as an existing destination.
+    let mut found_source = false;
+    for entry in fs::read_dir(parent)? {
+        let name = entry?.file_name();
+        if name == destination_name {
+            return Ok(false);
+        }
+        found_source |= name == source_name;
+    }
+    Ok(found_source)
 }
 
 #[cfg(windows)]
@@ -307,7 +375,6 @@ fn is_case_only_move(source: &Path, destination: &Path) -> Result<bool> {
     Ok(found_source)
 }
 
-#[cfg(windows)]
 fn move_with_new_case(
     copy: &WorkingCopy,
     source: &Path,
@@ -365,6 +432,41 @@ fn move_with_new_case(
     }
 }
 
+fn has_conflict_markers(path: &Path, cancellation: &Cancellation) -> Result<bool> {
+    use std::io::Read as _;
+
+    match path.symlink_metadata() {
+        Ok(metadata) if !metadata.is_file() => return Ok(false),
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    }
+    let mut file = File::open(path)?;
+    let mut buffer = [0; 8192];
+    let mut prefix = [0; 8];
+    let mut prefix_length = 0;
+    loop {
+        cancellation.check()?;
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            return Ok(false);
+        }
+        for &byte in &buffer[..count] {
+            if byte == b'\n' {
+                prefix_length = 0;
+            } else if let Some(slot) = prefix.get_mut(prefix_length) {
+                *slot = byte;
+                prefix_length += 1;
+                if prefix_length == prefix.len()
+                    && matches!(&prefix, b"<<<<<<< " | b"||||||| " | b">>>>>>> ")
+                {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+}
+
 fn check_write_authentication(
     target: OsString,
     revision: Option<&str>,
@@ -399,7 +501,8 @@ fn write_outcome(error: RpcError) -> RpcError {
     if matches!(
         error.kind,
         "timeout" | "cancelled" | "io" | "authentication" | "binary" | "output_limit"
-    ) || interrupted {
+    ) || interrupted
+    {
         return RpcError::new(
             "uncertain",
             format!(
@@ -455,20 +558,27 @@ fn checkout(
         cancellation,
     )
     .map_err(write_outcome)?;
-    let warning = auth
-        .remember(Some(address))
-        .and_then(|_| {
-            if auth.remember && auth.password.is_some() {
-                let copy = root_info(&destination, &Cancellation::default())?;
-                if copy.repository_url != address {
-                    auth.remember(Some(&copy.repository_url))?;
-                }
-            }
-            Ok(())
-        })
-        .err()
-        .map(|error| error.message);
-    Ok(json!({"text":result,"destination":destination,"warning":warning}))
+    let (working_copy_url, warning) = match root_info(&destination, &Cancellation::default()) {
+        Ok(copy) => (
+            Some(copy.url),
+            auth.remember(Some(&copy.repository_url))
+                .and_then(|()| {
+                    if copy.repository_url == address {
+                        Ok(())
+                    } else {
+                        auth.remember(Some(address))
+                    }
+                })
+                .err(),
+        ),
+        Err(error) => (None, Some(error)),
+    };
+    Ok(json!({
+        "text": result,
+        "destination": destination,
+        "working_copy_url": working_copy_url,
+        "warning": warning.map(|error| error.message),
+    }))
 }
 
 pub(super) fn run(params: Write, cancellation: &Cancellation) -> Result<Value> {
@@ -528,14 +638,15 @@ pub(super) fn run(params: Write, cancellation: &Cancellation) -> Result<Value> {
             if source == copy.root || destination == copy.root || source == destination {
                 return Err(invalid("Choose a new path within this working copy."));
             }
-            #[cfg(windows)]
             if is_case_only_move(&source, &destination)? {
                 return move_with_new_case(&copy, &source, &destination, cancellation);
             }
             ensure_new_move_path(&destination)?;
+            let source = peg(source);
+            ensure_file_external_excluded(&copy, std::slice::from_ref(&source), cancellation)?;
             (
                 flags(&["move"]),
-                vec![peg(source), literal_local_target(destination)],
+                vec![source, literal_local_target(destination)],
                 false,
             )
         }
@@ -554,6 +665,8 @@ pub(super) fn run(params: Write, cancellation: &Cancellation) -> Result<Value> {
             message: value,
         } => (
             with_message(
+                // SVN copies repository history recursively even at this depth.
+                // Local edits under a selected directory still need explicit targets.
                 flags(&["commit", "--depth", "empty"]),
                 message(&value)?,
                 &mut argument_file,
@@ -576,9 +689,7 @@ pub(super) fn run(params: Write, cancellation: &Cancellation) -> Result<Value> {
             )?,
             vec![
                 repository_target(&copy, &source)?,
-                url(&destination).and_then(|address| {
-                    repository_target(&copy, address).map(|_| OsString::from(address))
-                })?,
+                repository_target(&copy, &destination)?,
             ],
             true,
         ),
@@ -587,10 +698,7 @@ pub(super) fn run(params: Write, cancellation: &Cancellation) -> Result<Value> {
                 flags(&["switch", "--ignore-externals", "--accept", "postpone"]),
                 revision.as_deref(),
             )?,
-            vec![
-                repository_target(&copy, &url)?,
-                literal_local_target(&copy.root),
-            ],
+            vec![repository_target(&copy, &url)?, ".".into()],
             true,
         ),
         Operation::Merge {
@@ -612,19 +720,21 @@ pub(super) fn run(params: Write, cancellation: &Cancellation) -> Result<Value> {
             }
             (
                 args,
-                vec![
-                    repository_target(&copy, &source)?,
-                    literal_local_target(&copy.root),
-                ],
+                vec![repository_target(&copy, &source)?, ".".into()],
                 true,
             )
         }
         Operation::SetProperty { path, name, value } => {
-            if name.is_empty() || name.starts_with('-') || name.chars().any(char::is_whitespace) {
+            if invalid_metadata_name(&name) || name.chars().any(char::is_whitespace) {
                 return Err(invalid("Enter a valid SVN property name."));
             }
             let path = peg(file_target(&copy.root, &path)?);
             if let Some(value) = value {
+                if invalid_multiline_text(&value, MAX_PROPERTY_VALUE_BYTES) {
+                    return Err(invalid(
+                        "The SVN property value is too large or contains an invalid character.",
+                    ));
+                }
                 use std::io::Write as _;
                 let mut file = tempfile::NamedTempFile::new()?;
                 file.write_all(value.as_bytes())?;
@@ -643,6 +753,11 @@ pub(super) fn run(params: Write, cancellation: &Cancellation) -> Result<Value> {
         Operation::Lock { paths, message } => {
             let mut args = flags(&["lock"]);
             if let Some(message) = message {
+                if invalid_multiline_text(&message, MAX_MESSAGE_BYTES) {
+                    return Err(invalid(
+                        "The SVN lock comment is too large or contains an invalid character.",
+                    ));
+                }
                 args = with_message(args, &message, &mut argument_file)?;
             }
             (args, selected(&copy.root, &paths)?, true)
@@ -651,7 +766,7 @@ pub(super) fn run(params: Write, cancellation: &Cancellation) -> Result<Value> {
         Operation::Changelist { paths, name } => {
             let mut args = flags(&["changelist"]);
             if let Some(name) = name {
-                if name.trim().is_empty() || name.starts_with('-') {
+                if invalid_metadata_name(&name) {
                     return Err(invalid("Enter a valid changelist name."));
                 }
                 args.push(name.into());
@@ -674,21 +789,23 @@ pub(super) fn run(params: Write, cancellation: &Cancellation) -> Result<Value> {
                 .iter()
                 .find(|entry| entry.path == path && entry.conflict())
                 .ok_or_else(|| invalid("This path has no unresolved SVN conflict."))?;
-            if let Some(kind) = kind {
-                let text = entry.item == "conflicted";
-                let property = entry.props == "conflicted";
-                let tree = entry.tree_conflicted;
-                let actual = match (text, property, tree) {
-                    (true, false, false) => ConflictKind::Text,
-                    (false, true, false) => ConflictKind::Property,
-                    (false, false, true) => ConflictKind::Tree,
-                    _ => ConflictKind::Mixed,
-                };
-                if kind != actual {
-                    return Err(invalid(
-                        "The SVN conflict changed. Reopen it before resolving.",
-                    ));
-                }
+            if entry.file_external {
+                return Err(invalid(format!("{path} is an SVN file external.")));
+            }
+            let actual_kind = match (
+                entry.item == "conflicted",
+                entry.props == "conflicted",
+                entry.tree_conflicted,
+            ) {
+                (true, false, false) => ConflictKind::Text,
+                (false, true, false) => ConflictKind::Property,
+                (false, false, true) => ConflictKind::Tree,
+                _ => ConflictKind::Mixed,
+            };
+            if kind.is_some_and(|kind| kind != actual_kind) {
+                return Err(invalid(
+                    "The SVN conflict changed. Reopen it before resolving.",
+                ));
             }
             let args = if kind == Some(ConflictKind::Tree) && accept == Accept::TheirsFull {
                 let output = command(
@@ -718,7 +835,7 @@ pub(super) fn run(params: Write, cancellation: &Cancellation) -> Result<Value> {
                 // node underneath the local replacement. Revert just that node.
                 flags(&["revert", "--depth", "empty"])
             } else {
-                if matches!(kind, Some(ConflictKind::Tree | ConflictKind::Mixed))
+                if matches!(actual_kind, ConflictKind::Tree | ConflictKind::Mixed)
                     && accept != Accept::Working
                 {
                     return Err(invalid(
@@ -727,12 +844,7 @@ pub(super) fn run(params: Write, cancellation: &Cancellation) -> Result<Value> {
                 }
                 if entry.item == "conflicted"
                     && accept == Accept::Working
-                    && let Some(content) = read::read_small_text(&target)
-                    && content.lines().any(|line| {
-                        line.starts_with("<<<<<<< ")
-                            || line.starts_with("||||||| ")
-                            || line.starts_with(">>>>>>> ")
-                    })
+                    && has_conflict_markers(&target, cancellation)?
                 {
                     return Err(invalid(
                         "Remove all conflict markers and save before marking the file resolved.",
@@ -747,22 +859,14 @@ pub(super) fn run(params: Write, cancellation: &Cancellation) -> Result<Value> {
     if matches!(
         args.first().and_then(|s| s.to_str()),
         Some(
-            "add"
-                | "delete"
-                | "move"
-                | "revert"
-                | "propset"
-                | "propdel"
-                | "lock"
-                | "unlock"
-                | "changelist"
-                | "resolve"
+            "add" | "delete" | "revert" | "propset" | "propdel" | "lock" | "unlock" | "changelist"
         )
     ) {
         ensure_file_external_excluded(&copy, &targets, cancellation)?;
     }
     let local = Auth::default();
     let effective_auth = if touches_server { &auth } else { &local };
+    let switched = args.first().is_some_and(|argument| argument == "switch");
     let writes_to_server = touches_server && !args.iter().any(|argument| argument == "--dry-run");
     if writes_to_server {
         let target = if matches!(
@@ -800,11 +904,20 @@ pub(super) fn run(params: Write, cancellation: &Cancellation) -> Result<Value> {
     drop(argument_file);
     match output {
         Ok(content) => {
+            let (working_copy_url, metadata_warning) = if switched {
+                match root_info(&copy.root, &Cancellation::default()) {
+                    Ok(updated_copy) => (Some(updated_copy.url), None),
+                    Err(error) => (None, Some(error)),
+                }
+            } else {
+                (None, None)
+            };
             let warning = effective_auth
                 .remember(Some(&copy.repository_url))
                 .err()
+                .or(metadata_warning)
                 .map(|error| error.message);
-            Ok(json!({"text":content,"warning":warning}))
+            Ok(json!({"text":content,"working_copy_url":working_copy_url,"warning":warning}))
         }
         Err(error) if writes_to_server => Err(write_outcome(error)),
         Err(error) => Err(error),

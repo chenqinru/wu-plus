@@ -146,7 +146,7 @@ function BundleSubversion {
 
 function BuildWuAndItsFriends {
     Write-Output "Building Wu and its friends, for channel: $channel"
-    cargo --config .cargo/bundle-config.toml build --release --package wu --package cli --package auto_update_helper --target $target
+    cargo --config .cargo/bundle-config.toml build --locked --release --package wu --package cli --package auto_update_helper --target $target
     cargo build --locked --release --manifest-path plugin/Cargo.toml --target $target --target-dir target
     Copy-Item -Path ".\$CargoOutDir\wu.exe" -Destination "$innoDir\Wu.exe" -Force
     Copy-Item -Path ".\$CargoOutDir\cli.exe" -Destination "$innoDir\cli.exe" -Force
@@ -154,10 +154,10 @@ function BuildWuAndItsFriends {
     Copy-Item -Path ".\$CargoOutDir\wu-plus-subversion-provider.exe" -Destination "$innoDir\wu-plus-subversion-provider.exe" -Force
     switch ($channel) {
         "stable" {
-            cargo --config .cargo/bundle-config.toml build --release --features stable --no-default-features --package explorer_command_injector --target $target
+            cargo --config .cargo/bundle-config.toml build --locked --release --features stable --no-default-features --package explorer_command_injector --target $target
         }
         default {
-            cargo --config .cargo/bundle-config.toml build --release --package explorer_command_injector --target $target
+            cargo --config .cargo/bundle-config.toml build --locked --release --package explorer_command_injector --target $target
         }
     }
     Copy-Item -Path ".\$CargoOutDir\explorer_command_injector.dll" -Destination "$innoDir\zed_explorer_command_injector.dll" -Force
@@ -165,7 +165,7 @@ function BuildWuAndItsFriends {
 
 function BuildRemoteServer {
     Write-Output "Building remote_server for $target"
-    cargo --config .cargo/bundle-config.toml build --release --package remote_server --target $target
+    cargo --config .cargo/bundle-config.toml build --locked --release --package remote_server --target $target
 
     $remoteServerSrc = (Resolve-Path ".\$CargoOutDir\remote_server.exe").Path
     $remoteServerDst = "$workspace\target\wu-remote-server-windows-$Architecture.gz"
@@ -203,14 +203,20 @@ function DownloadAMDGpuServices {
     $url = "https://codeload.github.com/GPUOpen-LibrariesAndSDKs/AGS_SDK/zip/refs/tags/v6.3.0"
     $zipPath = ".\AGS_SDK_v6.3.0.zip"
     Invoke-WebRequest -Uri $url -OutFile $zipPath
+    if ((Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash -ne '292c5ce0c7f51d44a1e56f2a73d82f1e7304bb14d2b8e39a05708877210de884') {
+        throw 'AMD GPU Services archive checksum mismatch'
+    }
     Expand-Archive -Path $zipPath -DestinationPath "." -Force
 }
 
 function DownloadConpty {
     # TODO: Switch back to the stable channel once Microsoft finally decides to publish v1.26
     $url = "https://github.com/microsoft/terminal/releases/download/v1.25.1912.0/Microsoft.Windows.Console.ConPTY.1.25.260710002-preview.nupkg"
-    $zipPath = ".\Microsoft.Windows.Console.ConPTY.1.25.260710002-preview.nupkg"
+    $zipPath = ".\Microsoft.Windows.Console.ConPTY.1.25.260710002-preview.zip"
     Invoke-WebRequest -Uri $url -OutFile $zipPath
+    if ((Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash -ne '05fe9b571ea4fb198f5012405cb39a132cf23eee50feaa496524c149b2502692') {
+        throw 'ConPTY archive checksum mismatch'
+    }
     Expand-Archive -Path $zipPath -DestinationPath ".\conpty" -Force
 }
 
@@ -237,9 +243,17 @@ function CollectFiles {
 
 function BuildInstaller {
     $issFilePath = "$innoDir\zed.iss"
+    [xml]$appxManifest = Get-Content -LiteralPath "$innoDir\make_appx\AppxManifest.xml" -Raw
+    $appxIdentity = $appxManifest.Package.Identity
+    $appxName = $appxIdentity.GetAttribute('Name').Replace("'", "''")
+    $appxPublisher = $appxIdentity.GetAttribute('Publisher').Replace("'", "''")
+    $appxRemoval = "Get-AppxPackage -Name '$appxName' | Where-Object Publisher -eq '$appxPublisher' | Remove-AppxPackage -ErrorAction Stop"
+    # Keep the publisher's distinguished name intact across Inno Setup and Windows command-line quoting.
+    $appxRemovalCommand = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($appxRemoval))
+    $stableAppId = "{{1DCFCB93-8D27-4132-83F4-678BEDDA3DC6}"
     switch ($channel) {
         "stable" {
-            $appId = "{{1DCFCB93-8D27-4132-83F4-678BEDDA3DC6}"
+            $appId = $stableAppId
             $appIconName = "app-icon"
             $appName = "Wu Plus"
             $appDisplayName = "Wu Plus"
@@ -251,7 +265,7 @@ function BuildInstaller {
             $regValueName = "WuPlus"
             $appUserId = "Chenqinru.WuPlus"
             $appShellNameShort = "W&u Plus"
-            $appAppxFullName = "Chenqinru.WuPlus_1.0.0.0_neutral__japxn1gcva8rg"
+            $appProtocol = "wu-plus"
         }
         "dev" {
             $appId = "{{925F3B18-9BBD-40D3-A290-445A82B499A4}"
@@ -264,7 +278,7 @@ function BuildInstaller {
             $regValueName = "WuPlusDev"
             $appUserId = "Chenqinru.WuPlus.Dev"
             $appShellNameShort = "W&u Plus Dev"
-            $appAppxFullName = "Chenqinru.WuPlus.Dev_1.0.0.0_neutral__japxn1gcva8rg"
+            $appProtocol = "wu-plus-dev"
         }
         default {
             Write-Error "can't bundle installer for $channel."
@@ -277,6 +291,7 @@ function BuildInstaller {
 
     $definitions = @{
         "AppId"          = $appId
+        "StableAppId"    = $stableAppId
         "AppIconName"    = $appIconName
         "OutputDir"      = "$workspace\target"
         "AppSetupName"   = $appSetupName
@@ -285,12 +300,13 @@ function BuildInstaller {
         "RegValueName"   = $regValueName
         "AppMutex"       = $appMutex
         "AppExeName"     = $appExeName
+        "AppProtocol"    = $appProtocol
         "ResourcesDir"   = "$innoDir"
         "ShellNameShort" = $appShellNameShort
         "AppUserId"      = $appUserId
+        "AppxRemovalCommand" = $appxRemovalCommand
         "Version"        = "$env:RELEASE_VERSION"
         "SourceDir"      = "$workspace"
-        "AppxFullName"   = $appAppxFullName
     }
 
     $defs = @()

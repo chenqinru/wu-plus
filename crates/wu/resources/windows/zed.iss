@@ -49,10 +49,18 @@ Name: "simplifiedChinese"; MessagesFile: "{#ResourcesDir}\messages\Default.zh-cn
 ; Delete logs
 Type: filesandordirs; Name: "{app}\tools"
 Type: filesandordirs; Name: "{app}\updates"
+Type: filesandordirs; Name: "{app}\install"
+Type: filesandordirs; Name: "{app}\old"
+Type: files; Name: "{app}\old-applied"
 ; Delete newer files which may not have been added by the initial installation
+Type: files; Name: "{app}\wu-plus-subversion-provider.exe"
+Type: filesandordirs; Name: "{app}\subversion"
 Type: filesandordirs; Name: "{app}\x64"
 Type: filesandordirs; Name: "{app}\arm64"
 
+[InstallDelete]
+Type: files; Name: "{app}\updates\versions.txt"; Check: IsUpdating
+Type: filesandordirs; Name: "{app}\install"; Check: IsUpdating
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
@@ -63,6 +71,7 @@ Name: "addtopath"; Description: "{cm:AddToPath}"; GroupDescription: "{cm:Other}"
 
 [Dirs]
 Name: "{app}"; AfterInstall: DisableAppDirInheritance
+Name: "{app}\updates"; Check: IsUpdating
 
 [Files]
 Source: "{#ResourcesDir}\Wu.exe"; DestDir: "{code:GetInstallDir}"; Flags: ignoreversion
@@ -91,7 +100,7 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}.exe"; Tasks: de
 Filename: "{app}\{#AppExeName}.exe"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall; Check: WizardNotSilent
 
 [UninstallRun]
-Filename: "powershell.exe"; Parameters: "Invoke-Command -ScriptBlock {{Remove-AppxPackage -Package ""{#AppxFullName}""}"; Check: IsWindows11OrLater; Flags: shellexec waituntilterminated runhidden
+Filename: "powershell.exe"; Parameters: "-NoProfile -EncodedCommand {#AppxRemovalCommand}"; Check: IsWindows11OrLater; Flags: waituntilterminated runhidden
 
 [Registry]
 Root: HKCU; Subkey: "Software\Classes\.ascx\OpenWithProgids"; ValueType: none; ValueName: "{#RegValueName}"; Flags: deletevalue uninsdeletevalue; Tasks: associatewithfiles
@@ -1236,10 +1245,12 @@ Root: HKCU; Subkey: "Software\Classes\{#RegValueName}SourceFile\DefaultIcon"; Va
 Root: HKCU; Subkey: "Software\Classes\{#RegValueName}SourceFile\shell\open"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExeName}.exe"""
 Root: HKCU; Subkey: "Software\Classes\{#RegValueName}SourceFile\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExeName}.exe"" ""%1"""
 
+#if AppProtocol == "wu-plus"
 Root: HKCU; Subkey: "Software\Classes\Applications\{#AppExeName}.exe"; ValueType: none; ValueName: ""; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\Applications\{#AppExeName}.exe\DefaultIcon"; ValueType: none; Flags: deletekey
 Root: HKCU; Subkey: "Software\Classes\Applications\{#AppExeName}.exe\shell\open"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\{#AppExeName}.exe"""
 Root: HKCU; Subkey: "Software\Classes\Applications\{#AppExeName}.exe\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExeName}.exe"" ""%1"""
+#endif
 
 Root: HKCU; Subkey: "Software\Classes\{#RegValueName}ContextMenu"; ValueType: expandsz; ValueName: "Title"; ValueData: "{cm:OpenWithContextMenu,{#ShellNameShort}}"; Tasks: addcontextmenufiles; Flags: uninsdeletekey; Check: UsesWindows11ContextMenu
 Root: HKCU; Subkey: "Software\Classes\*\shell\{#RegValueName}"; ValueType: expandsz; ValueName: ""; ValueData: "{cm:OpenWithContextMenu,{#ShellNameShort}}"; Tasks: addcontextmenufiles; Flags: uninsdeletekey; Check: not UsesWindows11ContextMenu
@@ -1408,12 +1419,23 @@ Root: HKCU; Subkey: "Software\{#RegValueName}\Capabilities\FileAssociations"; Va
 Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{code:AddToPath|{app}\bin}"; Tasks: addtopath; Check: NeedsAddToPath(ExpandConstant('{app}\bin'))
 
 ; URI Scheme
-Root: HKCU; Subkey: "Software\Classes\wu-plus"; ValueType: "string"; ValueData: "URL:wu-plus Protocol"; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Classes\wu-plus"; ValueType: "string"; ValueName: "URL Protocol"; ValueData: ""
-Root: HKCU; Subkey: "Software\Classes\wu-plus\DefaultIcon"; ValueType: "string"; ValueData: "{app}\Wu.exe,1"
-Root: HKCU; Subkey: "Software\Classes\wu-plus\shell\open\command"; ValueType: "string"; ValueData: """{app}\Wu.exe"" ""%1"""
+Root: HKCU; Subkey: "Software\Classes\{#AppProtocol}"; ValueType: string; ValueData: "URL:{#AppProtocol} Protocol"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\{#AppProtocol}"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\{#AppProtocol}\DefaultIcon"; ValueType: string; ValueData: "{app}\Wu.exe,1"
+Root: HKCU; Subkey: "Software\Classes\{#AppProtocol}\shell\open\command"; ValueType: string; ValueData: """{app}\Wu.exe"" ""%1"""
 
 [Code]
+#if AppProtocol == "wu-plus-dev"
+const
+  StableProtocolKey = 'Software\Classes\wu-plus';
+  StableApplicationKey = 'Software\Classes\Applications\Wu.exe';
+#endif
+var
+  UpdateFileLock: TFileStream;
+#if AppProtocol == "wu-plus-dev"
+  RestoreStableProtocol, RestoreStableApplication: Boolean;
+#endif
+
 function WizardNotSilent(): Boolean;
 begin
   Result := not WizardSilent();
@@ -1482,6 +1504,58 @@ begin
     Result := OrigPath + ';' + path
 end;
 
+#if AppProtocol == "wu-plus-dev"
+function StableExecutable(): String;
+var
+  Location: String;
+begin
+  Result := '';
+  if RegQueryStringValue(HKCU, ExpandConstant('Software\Microsoft\Windows\CurrentVersion\Uninstall\{#StableAppId}_is1'), 'InstallLocation', Location) then
+  begin
+    Location := AddBackslash(Location) + 'Wu.exe';
+    if FileExists(Location) then
+      Result := Location;
+  end;
+end;
+
+function HasShellHandler(const Key, Executable: String): Boolean;
+var
+  Command: String;
+begin
+  Result := (Executable <> '') and
+    RegQueryStringValue(HKCU, Key + '\shell\open\command', '', Command) and
+    (CompareText(Command, '"' + Executable + '" "%1"') = 0);
+end;
+
+procedure RestoreStableHandler(const Key, Executable: String);
+begin
+  if (Executable = '') or RegKeyExists(HKCU, Key) then
+    exit;
+  if Key = StableProtocolKey then
+  begin
+    if not RegWriteStringValue(HKCU, Key, '', 'URL:wu-plus Protocol') or
+      not RegWriteStringValue(HKCU, Key, 'URL Protocol', '') or
+      not RegWriteStringValue(HKCU, Key + '\DefaultIcon', '', Executable + ',1') then
+      Log('Could not restore the stable URL protocol metadata.');
+  end
+  else if not RegWriteStringValue(HKCU, Key + '\shell\open', 'Icon', '"' + Executable + '"') then
+    Log('Could not restore the stable application icon.');
+  if not RegWriteStringValue(HKCU, Key + '\shell\open\command', '', '"' + Executable + '" "%1"') then
+    Log('Could not restore the stable shell command.');
+end;
+
+procedure MigrateLegacyDevHandler(const Key: String);
+begin
+  if HasShellHandler(Key, ExpandConstant('{app}\Wu.exe')) then
+  begin
+    if RegDeleteKeyIncludingSubkeys(HKCU, Key) then
+      RestoreStableHandler(Key, StableExecutable())
+    else
+      Log('Could not remove the previous shared registry entry: ' + Key);
+  end;
+end;
+#endif
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   Path: string;
@@ -1489,7 +1563,28 @@ var
   Parts: TArrayOfString;
   NewPath: string;
   i: Integer;
+#if AppProtocol == "wu-plus-dev"
+  Stable, Dev: String;
+#endif
 begin
+#if AppProtocol == "wu-plus-dev"
+  // The uninstall log for an in-place upgrade may still delete the old shared keys.
+  if CurUninstallStep = usUninstall then
+  begin
+    Stable := StableExecutable();
+    Dev := ExpandConstant('{app}\Wu.exe');
+    RestoreStableProtocol := HasShellHandler(StableProtocolKey, Stable) or HasShellHandler(StableProtocolKey, Dev);
+    RestoreStableApplication := HasShellHandler(StableApplicationKey, Stable) or HasShellHandler(StableApplicationKey, Dev);
+  end
+  else if CurUninstallStep = usPostUninstall then
+  begin
+    Stable := StableExecutable();
+    if RestoreStableProtocol then
+      RestoreStableHandler(StableProtocolKey, Stable);
+    if RestoreStableApplication then
+      RestoreStableHandler(StableApplicationKey, Stable);
+  end;
+#endif
   if not CurUninstallStep = usUninstall then begin
     exit;
   end;
@@ -1539,11 +1634,19 @@ begin
   end;
 end;
 
-procedure RemoveAppxPackage();
+procedure RemoveInstalledAppxPackage();
 var
-  RemoveAppxPackageResultCode: Integer;
+  ResultCode: Integer;
 begin
-  ShellExec('', 'powershell.exe', '-Command ' + AddQuotes('Remove-AppxPackage -Package ''{#AppxFullName}'''), '', SW_HIDE, ewWaitUntilTerminated, RemoveAppxPackageResultCode);
+  if not Exec('powershell.exe', '-NoProfile -EncodedCommand {#AppxRemovalCommand}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+    Log('Could not start PowerShell to unregister the Explorer context menu: ' + IntToStr(ResultCode))
+  else if ResultCode <> 0 then
+    Log('Could not unregister the Explorer context menu: ' + IntToStr(ResultCode));
+end;
+
+procedure RemoveAppxPackage();
+begin
+  RemoveInstalledAppxPackage();
   if not WizardIsTaskSelected('addcontextmenufiles') then begin
     RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\{#RegValueName}ContextMenu');
   end;
@@ -1559,21 +1662,75 @@ begin
   Result := SwitchHasValue('update', 'true') and WizardSilent();
 end;
 
-procedure CurStepChanged(CurStep: TSetupStep);
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  Result := '';
+  if DirExists(ExpandConstant('{app}\tools')) and not Assigned(UpdateFileLock) then
+  begin
+    try
+      UpdateFileLock := TFileStream.Create(ExpandConstant('{app}\tools\auto_update.lock'), fmCreate or fmShareExclusive);
+    except
+      Result := CustomMessage('UpdateInstallationLocked');
+      exit;
+    end;
+  end;
+  if IsUpdating() and DirExists(ExpandConstant('{app}\old')) and not FileExists(ExpandConstant('{app}\old-applied')) then
+  begin
+    if Assigned(UpdateFileLock) then
+    begin
+      UpdateFileLock.Free;
+      UpdateFileLock := nil;
+    end;
+    Result := CustomMessage('UpdateBackupNeedsRepair');
+  end;
+end;
+
+procedure DeinitializeSetup();
+begin
+  if Assigned(UpdateFileLock) then
+    UpdateFileLock.Free;
+end;
+
+procedure ClearPreviousUpdateAfterReinstall();
 var
-  ResultCode: Integer;
+  PendingFlag, StagedInstall, Backup, AppliedMarker: String;
+begin
+  PendingFlag := ExpandConstant('{app}\updates\versions.txt');
+  StagedInstall := ExpandConstant('{app}\install');
+  Backup := ExpandConstant('{app}\old');
+  AppliedMarker := ExpandConstant('{app}\old-applied');
+  if FileExists(PendingFlag) and not DeleteFile(PendingFlag) then
+    Log('Could not remove the superseded pending update flag.');
+  if DirExists(StagedInstall) and not DelTree(StagedInstall, True, True, True) then
+    Log('Could not remove the superseded staged update.');
+  if DirExists(Backup) and not SaveStringToFile(AppliedMarker, '', False) then
+    Log('Could not record that the previous backup can be removed.');
+  if DirExists(Backup) and not DelTree(Backup, True, True, True) then
+    Log('Could not remove the superseded backup.')
+  else if FileExists(AppliedMarker) and not DeleteFile(AppliedMarker) then
+    Log('Could not remove the applied update marker.');
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if (CurStep = ssInstall) and IsWindows11OrLater() and not UsesWindows11ContextMenu() then
   begin
-    ShellExec('', 'powershell.exe', '-Command ' + AddQuotes('Remove-AppxPackage -Package ''{#AppxFullName}'''), '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    RemoveInstalledAppxPackage();
     RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\{#RegValueName}ContextMenu');
   end;
   if CurStep = ssPostInstall then
   begin
+#if AppProtocol == "wu-plus-dev"
+    MigrateLegacyDevHandler(StableProtocolKey);
+    MigrateLegacyDevHandler(StableApplicationKey);
+#endif
     if IsUpdating() then
     begin
-      SaveStringToFile(ExpandConstant('{app}\updates\versions.txt'), '{#Version}' + #13#10, True);
+      if not SaveStringToFile(ExpandConstant('{app}\updates\versions.txt'), '{#Version}' + #13#10, False) then
+        RaiseException(CustomMessage('PendingUpdateFlagFailed'));
     end
+    else
+      ClearPreviousUpdateAfterReinstall();
   end;
 end;
 

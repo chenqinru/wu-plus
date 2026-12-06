@@ -95,8 +95,9 @@ pub(crate) use git::DisplayDiffHunk;
 use git::InlineBlamePopover;
 pub use git::blame::{BlameRenderer, GitBlame};
 pub use git::{
-    DefaultDiffHunkRenderer, DiffHunkRenderer, HiddenDiffHunkRenderer,
-    HiddenUnstagedDiffHunkRenderer, render_diff_hunk_controls, set_blame_renderer,
+    DefaultDiffHunkRenderer, DiffHunkRenderer, ExternalBlameProvider, ExternalBlameSettings,
+    HiddenDiffHunkRenderer, HiddenUnstagedDiffHunkRenderer, render_diff_hunk_controls,
+    set_blame_renderer,
 };
 pub use hover_popover::hover_markdown_style;
 pub use inlays::Inlay;
@@ -1069,8 +1070,8 @@ pub struct Editor {
     buffer_serialization: Option<BufferSerialization>,
     show_selection_menu: Option<bool>,
     blame: Option<Entity<GitBlame>>,
-    external_blame_loader: Option<std::rc::Rc<dyn Fn(bool, &mut Window, &mut App)>>,
-    svn_settings: Option<project::project_settings::SvnSettings>,
+    external_blame_provider: Option<ExternalBlameProvider>,
+    external_blame_settings: Option<ExternalBlameSettings>,
     blame_subscription: Option<Subscription>,
     pending_blame_hover_observation: Option<Subscription>,
     custom_context_menu: Option<
@@ -2408,8 +2409,8 @@ impl Editor {
                 )
             }),
             blame: None,
-            external_blame_loader: None,
-            svn_settings: None,
+            external_blame_provider: None,
+            external_blame_settings: None,
             blame_subscription: None,
             pending_blame_hover_observation: None,
 
@@ -4235,8 +4236,8 @@ impl Editor {
             t!("Set Breakpoint")
         };
 
-        let git_blame_msg = if self.external_blame_loader.is_some() {
-            t!("SVN Blame")
+        let git_blame_msg = if let Some(provider) = &self.external_blame_provider {
+            (provider.action_label)()
         } else if self.show_git_blame_gutter {
             t!("Close Git Blame")
         } else {
@@ -9998,8 +9999,8 @@ impl Editor {
                 self.refresh_inline_diagnostics(false, window, cx);
             }
 
-            if self.external_blame_loader.is_some() {
-                self.apply_svn_settings(window, cx);
+            if self.has_external_blame_provider() {
+                self.apply_external_blame_settings(window, cx);
             } else if self.git_blame_inline_enabled != inline_blame_enabled {
                 self.toggle_git_blame_inline_internal(false, window, cx);
             }

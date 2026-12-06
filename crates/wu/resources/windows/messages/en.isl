@@ -14,3 +14,6 @@ Other=Other:
 SourceFile=%1 Source File
 OpenWithContextMenu=Open w&ith %1
 AppDescription=The fast, native code editor and agent workspace.
+UpdateBackupNeedsRepair=A previous Wu Plus update did not finish. Reinstall Wu Plus to repair it.
+UpdateInstallationLocked=Could not lock the Wu Plus installation. Close any other update or setup process and try again.
+PendingUpdateFlagFailed=Could not record the pending Wu Plus update.

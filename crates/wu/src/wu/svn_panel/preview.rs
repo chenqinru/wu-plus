@@ -64,11 +64,14 @@ impl Scope {
         let scope = self.clone();
         let pane = pane.downgrade();
         window.defer(cx, move |_, cx| {
-            let _ = scope.panel.update(cx, |panel, _| {
-                if panel.preview_generation == scope.generation {
-                    panel.preview_tab = Some((pane, item));
-                }
-            });
+            scope
+                .panel
+                .update(cx, |panel, _| {
+                    if panel.preview_generation == scope.generation {
+                        panel.preview_tab = Some((pane, item));
+                    }
+                })
+                .log_err();
         });
     }
 
@@ -1263,18 +1266,20 @@ impl Item for WorkingCopyDiff {
             let panel = self.panel.clone();
             let root = self.root.clone();
             cx.defer(move |cx| {
-                let _ = panel.update(cx, |panel, cx| {
-                    if panel.selected_root.as_ref() == Some(&root)
-                        && !panel.history.visible
-                        && panel
-                            .repo()
-                            .is_some_and(|repo| repo.entries.iter().any(|entry| entry.path == path))
-                    {
-                        panel.active_path = Some(path);
-                        panel.active_directory = None;
-                        cx.notify();
-                    }
-                });
+                panel
+                    .update(cx, |panel, cx| {
+                        if panel.selected_root.as_ref() == Some(&root)
+                            && !panel.history.visible
+                            && panel.repo().is_some_and(|repo| {
+                                repo.entries.iter().any(|entry| entry.path == path)
+                            })
+                        {
+                            panel.active_path = Some(path);
+                            panel.active_directory = None;
+                            cx.notify();
+                        }
+                    })
+                    .log_err();
             });
         }
         navigated

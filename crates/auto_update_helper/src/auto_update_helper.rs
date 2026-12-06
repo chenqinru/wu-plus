@@ -2,7 +2,7 @@
 
 #[cfg(target_os = "windows")]
 mod dialog;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 mod updater;
 
 #[cfg(target_os = "windows")]
@@ -25,7 +25,7 @@ mod windows_impl {
     };
 
     use super::dialog::create_dialog_window;
-    use super::updater::perform_update;
+    use super::updater::{perform_update, wait_for_application_exit};
     use anyhow::{Context as _, Result};
     use windows::{
         Win32::{
@@ -57,6 +57,15 @@ mod windows_impl {
             .parent()
             .context("No parent directory")?
             .to_path_buf();
+
+        if let Some(pid) = std::env::var_os("WU_PLUS_UPDATE_WAIT_FOR_PID") {
+            let pid = pid
+                .to_str()
+                .context("Invalid Wu Plus process ID")?
+                .parse()
+                .context("Invalid Wu Plus process ID")?;
+            wait_for_application_exit(&app_dir, pid)?;
+        }
 
         log::info!("======= Starting Wu update =======");
         let (tx, rx) = std::sync::mpsc::channel();

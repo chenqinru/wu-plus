@@ -4838,16 +4838,8 @@ fn panels_page() -> SettingsPage {
                 files: USER,
             }),
             SettingsPageItem::SettingItem(SettingItem {
-                title: if cfg!(target_os = "macos") {
-                    n!("Version Control Status")
-                } else {
-                    n!("Git Status")
-                },
-                description: if cfg!(target_os = "macos") {
-                    n!("Show version control colors on files and folders in the project panel.")
-                } else {
-                    n!("Show the Git status in the project panel.")
-                },
+                title: n!("Version Control Status"),
+                description: n!("Show version control colors on files and folders in the project panel."),
                 field: Box::new(SettingField {
                     json_path: Some("project_panel.git_status"),
                     pick: |settings_content| {

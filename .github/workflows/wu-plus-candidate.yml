@@ -261,6 +261,10 @@ jobs:
           upstream_tag=$(jq -er .tag scripts/wu-upstream.json)
           {
             cat .github/release/body.md
+            if grep -Fq "## $VERSION - " .github/release/CHANGELOG.md; then
+              printf '\n## Wu Plus %s\n\n' "$VERSION"
+              script/changelog-section "$VERSION"
+            fi
             printf '\n## Upstream Wu %s\n\n' "$upstream_tag"
             script/changelog-section "${upstream_tag#v}"
           } > "$RUNNER_TEMP/RELEASE_NOTES.md"

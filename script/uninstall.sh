@@ -44,6 +44,10 @@ linux() {
 
     if [ ! -d "$stable_app" ] && [ ! -d "$dev_app" ]; then
         prompt_remove_preferences \
+            "${XDG_CONFIG_HOME:-$HOME/.config}/wu-plus" \
+            "${XDG_DATA_HOME:-$HOME/.local/share}/wu-plus" \
+            "${XDG_STATE_HOME:-$HOME/.local/state}/wu-plus" \
+            "${XDG_CACHE_HOME:-$HOME/.cache}/wu-plus" \
             "${XDG_CONFIG_HOME:-$HOME/.config}/wu plus" \
             "${XDG_DATA_HOME:-$HOME/.local/share}/wu plus" \
             "${XDG_STATE_HOME:-$HOME/.local/state}/wu plus" \

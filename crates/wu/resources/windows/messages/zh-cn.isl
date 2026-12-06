@@ -8,3 +8,6 @@ Other=其他:
 SourceFile=%1 源文件
 OpenWithContextMenu=通过 %1 打开
 AppDescription=快速的原生代码编辑器和智能体工作区。
+UpdateBackupNeedsRepair=上次 Wu Plus 更新未完成。请重新运行安装程序修复。
+UpdateInstallationLocked=无法锁定 Wu Plus 安装目录。请关闭其他安装或更新进程后重试。
+PendingUpdateFlagFailed=无法记录待安装的 Wu Plus 更新。

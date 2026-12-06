@@ -100,5 +100,5 @@ jobs:
             gh release create "$tag" --repo "$GITHUB_REPOSITORY" --draft --target "$REVISION" \
               --title "Wu Plus $version" --notes-file RELEASE_NOTES.md
           fi
-          gh release upload "$tag" --repo "$GITHUB_REPOSITORY" "${assets[@]}" version.txt ../manifest/SHA256SUMS --clobber
+          gh release upload "$tag" --repo "$GITHUB_REPOSITORY" "${assets[@]}" version.txt RELEASE_NOTES.md ../manifest/SHA256SUMS --clobber
           gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --notes-file RELEASE_NOTES.md --draft=false --latest

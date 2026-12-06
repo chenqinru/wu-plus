@@ -100,19 +100,22 @@ case "$mode" in
       test -x "$stage/$codelldb_dir/extension/adapter/codelldb"
       mv "$stage/$codelldb_dir" "$project/.build/"
     fi
-    ln -sfn "$codelldb_dir" "$project/.build/codelldb"
-
-    # Wu 1.5.0 does not support the launch-specific adapter_binary setting.
-    wu_data="$HOME/Library/Application Support/Wu"
-    wu_adapters="$wu_data/debug_adapters"
+    # The native adapter loader falls back to this cache when GitHub is unavailable.
     cached_adapter="CodeLLDB_$codelldb_version"
-    if [[ -d "$wu_data" && ! -e "$wu_adapters/CodeLLDB/$cached_adapter" ]]; then
-      mkdir -p "$wu_adapters/CodeLLDB"
-      cache_stage=$(mktemp -d "$wu_adapters/.codelldb.XXXXXX")
-      trap 'rm -rf "$stage" "$cache_stage"' EXIT
-      ditto "$project/.build/$codelldb_dir" "$cache_stage/$cached_adapter"
-      mv -n "$cache_stage/$cached_adapter" "$wu_adapters/CodeLLDB/"
-    fi
+    for wu_data in "$HOME/Library/Application Support/Wu" \
+                   "$HOME/Library/Application Support/Wu Plus" \
+                   "$project/.build/dev-profile"; do
+      wu_adapters="$wu_data/debug_adapters/CodeLLDB"
+      if [[ -d "$wu_data" && ! -e "$wu_adapters/$cached_adapter" ]]; then
+        mkdir -p "$wu_adapters"
+        cache_stage=$(mktemp -d "$wu_adapters/../.codelldb.XXXXXX")
+        trap 'rm -rf "$stage" "$cache_stage"' EXIT
+        ditto "$project/.build/$codelldb_dir" "$cache_stage/$cached_adapter"
+        mv -n "$cache_stage/$cached_adapter" "$wu_adapters/"
+        rm -rf "$cache_stage"
+        trap 'rm -rf "$stage"' EXIT
+      fi
+    done
 
     # Keep the macOS debugging entitlement off the binary used for packaging.
     cp -c "$target/release-fast/wu" "$stage/wu"

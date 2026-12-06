@@ -134,7 +134,7 @@ fn send_args_to_instance(args: &Args) -> anyhow::Result<()> {
             match std::fs::canonicalize(&path) {
                 Ok(path) => paths.push(path.to_string_lossy().into_owned()),
                 Err(error) => {
-                    if path.starts_with("wu://")
+                    if cli::strip_wu_url_prefix(path).is_some()
                         || path.starts_with("http://")
                         || path.starts_with("https://")
                         || path.starts_with("file://")

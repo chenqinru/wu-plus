@@ -107,21 +107,27 @@ impl AppVersion {
         } else {
             pkg_version.parse().expect("invalid version in Cargo.toml")
         };
-        let mut pre = String::from(RELEASE_CHANNEL.dev_name());
-        pre.push_str(".wu-plus.");
-        pre.push_str(env!("WU_PLUS_REVISION"));
-
-        if let Some(build_id) = build_id {
-            pre.push('.');
-            pre.push_str(&build_id);
+        let mut metadata = format!(
+            "{}.wu-plus.{}",
+            RELEASE_CHANNEL.dev_name(),
+            env!("WU_PLUS_REVISION")
+        );
+        for (label, value) in [
+            ("build ID", build_id),
+            ("commit SHA", commit_sha.as_ref().map(|sha| sha.0.as_str())),
+        ] {
+            if let Some(value) = value {
+                if !value.is_empty() && semver::BuildMetadata::new(value).is_ok() {
+                    metadata.push('.');
+                    metadata.push_str(value);
+                } else {
+                    log::warn!("Ignoring invalid {label} in app version metadata");
+                }
+            }
         }
-
-        if let Some(sha) = commit_sha {
-            pre.push('.');
-            pre.push_str(&sha.0);
-        }
-        if let Ok(build) = semver::BuildMetadata::new(&pre) {
-            version.build = build;
+        match semver::BuildMetadata::new(&metadata) {
+            Ok(build) => version.build = build,
+            Err(error) => log::error!("Invalid Wu Plus version metadata: {error}"),
         }
 
         version
@@ -219,7 +225,6 @@ impl ReleaseChannel {
             ReleaseChannel::Stable => "io.github.chenqinru.wu-plus",
         }
     }
-
 
     /// Returns the Zed docs URL for this [`ReleaseChannel`] for the given
     /// `slug`.

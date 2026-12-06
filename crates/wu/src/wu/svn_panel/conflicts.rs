@@ -191,7 +191,7 @@ pub(super) fn open(
                             });
                             if section == Section::Text {
                                 let editor = view.read(cx).rhs_editor(cx);
-                                let set = editor.update(cx, |editor, cx| {
+                                let markers = editor.update(cx, |editor, cx| {
                                     editor.disable_diagnostics(cx);
                                     git_ui::attach_conflict_markers(
                                         editor,
@@ -201,8 +201,9 @@ pub(super) fn open(
                                         cx,
                                     )
                                 });
-                                subscriptions.push(cx.subscribe(&set, |_, _, _, cx| cx.notify()));
-                                marker_set = Some(set);
+                                subscriptions
+                                    .push(cx.observe(markers.set(), |_, _, cx| cx.notify()));
+                                marker_set = Some(markers);
                             }
                             (section, view)
                         })
@@ -238,7 +239,7 @@ struct Conflict {
     sections: Vec<Section>,
     comparisons: Vec<(Section, Entity<FileDiffView>)>,
     working: Option<Entity<Buffer>>,
-    marker_set: Option<Entity<project::ConflictSet>>,
+    marker_set: Option<git_ui::ExternalConflictMarkers>,
     details: Entity<Editor>,
     report: Report,
     is_mixed: bool,
@@ -266,7 +267,15 @@ impl Conflict {
     fn marker_count(&self, cx: &App) -> usize {
         self.marker_set
             .as_ref()
-            .map_or(0, |set| set.read(cx).snapshot.conflicts.len())
+            .map_or(0, |markers| markers.set().read(cx).snapshot.conflicts.len())
+    }
+
+    fn has_pending_markers(&self, cx: &App) -> bool {
+        self.marker_count(cx) != 0
+            || self
+                .marker_set
+                .as_ref()
+                .is_some_and(|markers| markers.is_parsing())
     }
 
     fn panel_action(
@@ -306,11 +315,11 @@ impl Conflict {
         let kind = if self.is_mixed {
             "mixed"
         } else {
-            match self.sections[0] {
-                Section::Text => "text",
-                Section::Properties => "property",
-                Section::Tree => "tree",
-                Section::Details => return,
+            match self.sections.first() {
+                Some(Section::Text) => "text",
+                Some(Section::Properties) => "property",
+                Some(Section::Tree) => "tree",
+                Some(Section::Details) | None => return,
             }
         };
         let expected_working = (kind == "tree" && accept == "theirs-full")
@@ -343,7 +352,7 @@ impl Conflict {
             });
             return;
         }
-        if self.marker_count(cx) != 0 || self.saving.is_some() {
+        if self.has_pending_markers(cx) || self.saving.is_some() {
             return;
         }
         let Some(panel) = self.panel.upgrade() else {
@@ -367,7 +376,7 @@ impl Conflict {
                 this.saving = None;
                 if let Err(error) = saved {
                     this.save_error = Some(error.to_string());
-                } else if !this.is_dirty(cx) && this.marker_count(cx) == 0 {
+                } else if !this.is_dirty(cx) && !this.has_pending_markers(cx) {
                     let confirmation = (kind == "mixed").then(|| {
                         let sections = this
                             .sections
@@ -547,11 +556,6 @@ impl Render for Conflict {
             })
             .unwrap_or_default();
         let disabled = !active || busy || self.saving.is_some();
-        let markers = if self.section == Section::Text {
-            self.marker_count(cx)
-        } else {
-            0
-        };
         let diff = self.diff().cloned();
         let controls = diff.as_ref().and_then(|diff| {
             let inner = diff.read(cx);
@@ -566,7 +570,8 @@ impl Render for Conflict {
             self.details.clone().into_any_element()
         };
         let editor = self.editor(cx);
-        let finish = self.sections[0] == self.section
+        let finish = self.section != Section::Details
+            && self.sections.first() == Some(&self.section)
             && (self.working.is_some() || self.section != Section::Text);
         v_flex()
             .size_full()
@@ -597,13 +602,20 @@ impl Render for Conflict {
                     .when(
                         active && self.section == Section::Text && self.working.is_some(),
                         |bar| {
+                            let markers = self.marker_count(cx);
+                            let updating = self
+                                .marker_set
+                                .as_ref()
+                                .is_some_and(git_ui::ExternalConflictMarkers::is_parsing);
+                            let status = if updating {
+                                t!("Updating Conflict Markers…")
+                            } else {
+                                t!("Remaining Conflict Blocks: {count}", count = markers)
+                            };
                             bar.child(
-                                Label::new(t!(
-                                    "Remaining Conflict Blocks: {count}",
-                                    count = markers
-                                ))
-                                .size(LabelSize::Small)
-                                .color(Color::Muted),
+                                Label::new(status)
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted),
                             )
                         },
                     )
@@ -704,7 +716,7 @@ impl Render for Conflict {
                         bar.child(self.resolution_button(
                             "working",
                             label,
-                            disabled || markers != 0,
+                            disabled || self.has_pending_markers(cx),
                             true,
                             cx,
                         ))
@@ -790,5 +802,66 @@ impl Render for Conflict {
                 )
             })
             .child(div().flex_1().min_h_0().child(body))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::TestAppContext;
+
+    #[gpui::test]
+    fn external_conflict_parse_tracks_replacement_tasks(cx: &mut TestAppContext) {
+        crate::wu::tests::init_test(cx);
+        let executor = cx.executor();
+        let buffer = cx.new(|cx| Buffer::local("", cx));
+        let (editor, cx) =
+            cx.add_window_view(|window, cx| Editor::for_buffer(buffer.clone(), None, window, cx));
+        let attach = |editor: &mut Editor, cx: &mut Context<Editor>| {
+            git_ui::attach_conflict_markers(
+                editor,
+                buffer.clone(),
+                "Mine".into(),
+                "Incoming".into(),
+                cx,
+            )
+        };
+        let markers = editor.update(cx, attach);
+        cx.run_until_parked();
+        assert!(!markers.is_parsing());
+
+        let temporary = "Temporary\n";
+        buffer.update(cx, |buffer, cx| buffer.edit([(0..0, temporary)], None, cx));
+        cx.run_until_parked();
+        assert!(markers.is_parsing());
+        let conflict = "<<<<<<< local\nMine\n=======\nIncoming\n>>>>>>> remote\n";
+        buffer.update(cx, |buffer, cx| {
+            buffer.edit([(0..temporary.len(), conflict)], None, cx)
+        });
+        cx.run_until_parked();
+        assert!(markers.is_parsing());
+
+        executor.advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert!(!markers.is_parsing());
+        assert_eq!(
+            markers
+                .set()
+                .read_with(cx, |set, _| set.snapshot.conflicts.len()),
+            1
+        );
+
+        buffer.update(cx, |buffer, cx| buffer.edit([(0..0, "\n")], None, cx));
+        assert!(markers.is_parsing());
+        let replacement = editor.update(cx, attach);
+        assert!(!markers.is_parsing());
+        cx.run_until_parked();
+        assert!(!replacement.is_parsing());
+        assert_eq!(
+            replacement
+                .set()
+                .read_with(cx, |set, _| set.snapshot.conflicts.len()),
+            1
+        );
     }
 }

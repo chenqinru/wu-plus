@@ -8378,6 +8378,7 @@ dependencies = [
  "const_format",
  "dirs",
  "ignore",
+ "tempfile",
  "util",
 ]
 
@@ -10181,6 +10182,7 @@ name = "release_channel"
 version = "0.1.0"
 dependencies = [
  "gpui",
+ "log",
  "semver",
 ]
 
@@ -15895,6 +15897,7 @@ dependencies = [
  "wu_actions",
  "wu_env_vars",
  "zed-reqwest",
+ "zeroize",
  "zlog",
  "zlog_settings",
  "ztracing",

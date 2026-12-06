@@ -36,6 +36,7 @@ use workspace::{
     OpenOptions, OpenVisible, Panel, Workspace,
     dock::{DockPosition, PanelEvent},
 };
+use zeroize::Zeroizing;
 
 actions!(svn, [TogglePanel]);
 
@@ -250,16 +251,24 @@ pub(super) const SETTINGS_EXTENSION: extensions_ui::SettingsExtension =
 
 fn svn_path_string(path: &Path) -> Option<String> {
     let path = path.to_str()?;
-    Some(if cfg!(windows) { path.replace('\\', "/") } else { path.to_owned() })
+    Some(if cfg!(windows) {
+        path.replace('\\', "/")
+    } else {
+        path.to_owned()
+    })
 }
 
 fn svn_install_hint() -> SharedString {
     #[cfg(target_os = "macos")]
     return t!("Install Subversion 1.14 or newer (brew install subversion).");
     #[cfg(target_os = "linux")]
-    return t!("Install Subversion 1.14 or newer using your package manager (for example, sudo apt install subversion).");
+    return t!(
+        "Install Subversion 1.14 or newer using your package manager (for example, sudo apt install subversion)."
+    );
     #[cfg(target_os = "windows")]
-    return t!("Install a Subversion 1.14 or newer command-line client (such as SlikSVN) and make sure svn.exe is on PATH.");
+    return t!(
+        "Install a Subversion 1.14 or newer command-line client (such as SlikSVN) and make sure svn.exe is on PATH."
+    );
 }
 
 fn has_svn_working_copy(roots: &[PathBuf]) -> bool {
@@ -307,8 +316,26 @@ type Connection = Shared<Task<Result<Arc<rpc::Client>, rpc::Error>>>;
 #[derive(Clone, serde::Serialize)]
 struct Credentials {
     username: String,
-    password: Option<String>,
-    remember: bool,
+    #[serde(serialize_with = "serialize_password")]
+    password: Option<Arc<Zeroizing<String>>>,
+}
+
+fn serialize_password<S>(
+    password: &Option<Arc<Zeroizing<String>>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serde::Serialize::serialize(
+        &password.as_ref().map(|password| password.as_str()),
+        serializer,
+    )
+}
+
+struct RepositoryCredentials {
+    url: String,
+    credentials: Credentials,
 }
 
 #[derive(Clone, Copy)]
@@ -349,14 +376,16 @@ enum PreviewRequest {
 pub(super) struct SvnPanel {
     workspace: WeakEntity<Workspace>,
     connecting: Option<Connection>,
+    connection_task: Option<Task<()>>,
     project: Entity<project::Project>,
     focus: FocusHandle,
     position: DockPosition,
-    scroll: ScrollHandle,
+    change_list: changes_view::ChangeList,
     repositories_scroll: ScrollHandle,
     history: history::PanelHistory,
     history_requests: history::Requests,
     commit_editor: Entity<Editor>,
+    commit_has_text: bool,
     commit_drafts: BTreeMap<PathBuf, String>,
     commit_draft_key: Option<String>,
     pending_commit_draft_save: Option<Task<()>>,
@@ -371,10 +400,11 @@ pub(super) struct SvnPanel {
     selected_paths: BTreeSet<String>,
     repository_selections: BTreeMap<PathBuf, BTreeSet<String>>,
     active_path: Option<String>,
-    credentials: BTreeMap<PathBuf, Credentials>,
+    credentials: BTreeMap<PathBuf, RepositoryCredentials>,
     enabled: bool,
     active: bool,
     busy: bool,
+    confirmation_pending: bool,
     scanning: bool,
     revision: u64,
     operation_id: Option<u64>,
@@ -429,11 +459,9 @@ impl SvnPanel {
             editor.set_placeholder_text(t!("Commit Message").as_ref(), window, cx);
             editor
         });
-        let commit_events = cx.observe(&commit_editor, |_, _, cx| cx.notify());
         let commit_buffer = commit_editor.read(cx).buffer().read(cx).as_singleton();
         let settings_store = store.clone();
         let mut subscriptions = vec![
-            commit_events,
             cx.on_app_quit(|panel, cx| {
                 let write = panel.flush_commit_drafts(cx);
                 async move {
@@ -495,9 +523,19 @@ impl SvnPanel {
             }),
         ];
         if let Some(buffer) = commit_buffer {
-            subscriptions.push(cx.subscribe(&buffer, |panel, _, event, cx| {
+            subscriptions.push(cx.subscribe(&buffer, |panel, buffer, event, cx| {
                 if matches!(event, language::BufferEvent::Edited { .. }) {
                     panel.save_commit_draft(cx);
+                    let has_text = buffer
+                        .read(cx)
+                        .text_snapshot()
+                        .as_rope()
+                        .chunks()
+                        .any(|chunk| !chunk.trim().is_empty());
+                    if panel.commit_has_text != has_text {
+                        panel.commit_has_text = has_text;
+                        cx.notify();
+                    }
                 }
             }));
         }
@@ -530,14 +568,16 @@ impl SvnPanel {
         let mut this = Self {
             workspace,
             connecting: None,
+            connection_task: None,
             project,
             focus: cx.focus_handle(),
             position: DockPosition::Left,
-            scroll: ScrollHandle::new(),
+            change_list: changes_view::ChangeList::default(),
             repositories_scroll: ScrollHandle::new(),
             history: history::PanelHistory::default(),
             history_requests: history::Requests::default(),
             commit_editor,
+            commit_has_text: false,
             commit_drafts: BTreeMap::new(),
             commit_draft_key: None,
             pending_commit_draft_save: None,
@@ -556,6 +596,7 @@ impl SvnPanel {
             enabled: false,
             active: false,
             busy: false,
+            confirmation_pending: false,
             scanning: false,
             revision: 0,
             operation_id: None,
@@ -618,6 +659,7 @@ impl SvnPanel {
         self.provider = provider;
         self.client = None;
         self.connecting = None;
+        self.connection_task = None;
         self.refresh = None;
         self.operation = None;
         self.deferred_refresh = None;
@@ -628,6 +670,7 @@ impl SvnPanel {
         self.checkout_root = None;
         if !self.repos.is_empty() {
             self.repos.clear();
+            self.change_list.invalidate();
             self.publish_project_statuses(BTreeMap::new(), cx);
         }
         self.set_current(None, window, cx);
@@ -649,21 +692,75 @@ impl SvnPanel {
         });
     }
 
-    fn connection(&mut self, cx: &App) -> Option<Connection> {
-        if let Some(client) = &self.client {
+    fn has_provider_connection(&self) -> bool {
+        self.client
+            .as_ref()
+            .is_some_and(|client| client.is_connected())
+    }
+
+    fn connection(&mut self, cx: &mut Context<Self>) -> Option<Connection> {
+        if let Some(client) = &self.client
+            && client.is_connected()
+        {
             return Some(Task::ready(Ok(client.clone())).shared());
         }
+        if self.client.take().is_some() {
+            self.history_requests.clear();
+        }
+        if let Some(connection) = &self.connecting {
+            return Some(connection.clone());
+        }
         let provider = self.provider.clone()?;
-        Some(
-            self.connecting
-                .get_or_insert_with(|| {
-                    cx.background_spawn(async move {
-                        rpc::Client::connect(&provider.executable()?).await
-                    })
-                    .shared()
+        let executor = cx.background_executor().clone();
+        let connection = cx
+            .background_spawn(async move {
+                rpc::Client::connect(&provider.executable()?, executor).await
+            })
+            .shared();
+        self.connecting = Some(connection.clone());
+        let connecting = connection.clone();
+        self.connection_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = connecting.clone().await;
+            let notification = this
+                .update(cx, |this, cx| {
+                    if !this
+                        .connecting
+                        .as_ref()
+                        .is_some_and(|current| current.ptr_eq(&connecting))
+                    {
+                        return None;
+                    }
+                    this.connecting = None;
+                    this.client = outcome.ok().filter(|client| client.is_connected());
+                    cx.notify();
+                    this.client
+                        .as_ref()
+                        .map(|client| (Arc::downgrade(client), client.disconnected()))
                 })
-                .clone(),
-        )
+                .log_err()
+                .flatten();
+            // The completed shared future retains its client until the last clone is dropped.
+            drop(connecting);
+            let Some((previous, disconnected)) = notification else {
+                return;
+            };
+            if disconnected.await.is_err() {
+                log::debug!("The SVN provider shutdown notifier was dropped.");
+            }
+            this.update(cx, |this, cx| {
+                if this
+                    .client
+                    .as_ref()
+                    .is_some_and(|client| std::ptr::eq(Arc::as_ptr(client), previous.as_ptr()))
+                {
+                    this.client = None;
+                    this.history_requests.clear();
+                    cx.notify();
+                }
+            })
+            .log_err();
+        }));
+        Some(connection)
     }
 
     fn schedule_refresh(&mut self, discover: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -679,11 +776,12 @@ impl SvnPanel {
             cx.background_executor()
                 .timer(Duration::from_millis(450))
                 .await;
-            let _ = this.update_in(cx, |this, window, cx| {
+            this.update_in(cx, |this, window, cx| {
                 if let Some(discover) = this.pending_refresh {
                     this.refresh(discover, window, cx);
                 }
-            });
+            })
+            .log_err();
         }));
     }
 
@@ -773,6 +871,7 @@ impl SvnPanel {
                             entries,
                             error: None,
                         },
+                        Err(error) if !client.is_connected() => return Err(error),
                         Err(error) => Repo {
                             copy,
                             entries: Vec::new(),
@@ -781,18 +880,16 @@ impl SvnPanel {
                     });
                 }
                 let statuses = project_statuses(&repos);
-                Ok::<_, rpc::Error>((client, repos, warnings, statuses))
+                Ok::<_, rpc::Error>((repos, warnings, statuses))
             });
             let result = scan.await;
-            let _ = this.update_in(cx, |this, window, cx| {
+            this.update_in(cx, |this, window, cx| {
                 if revision != this.revision {
                     return;
                 }
                 this.scanning = false;
-                this.connecting = None;
                 match result {
-                    Ok((client, repos, warnings, statuses)) => {
-                        this.client = (!repos.is_empty() || this.active).then_some(client);
+                    Ok((repos, warnings, statuses)) => {
                         if discover {
                             let previous = this
                                 .repos
@@ -809,8 +906,14 @@ impl SvnPanel {
                                 .collect();
                             this.recheck_editor_locations(&changed_roots, window, cx);
                         }
+                        this.credentials.retain(|root, stored| {
+                            repos
+                                .iter()
+                                .any(|repo| &repo.copy.root == root && repo.copy.url == stored.url)
+                        });
                         this.reconcile_repository_history(&repos);
                         this.repos = repos;
+                        this.change_list.invalidate();
                         this.publish_project_statuses(statuses, cx);
                         let contains =
                             |path: &PathBuf| this.repos.iter().any(|repo| &repo.copy.root == path);
@@ -853,7 +956,13 @@ impl SvnPanel {
                         }
                     }
                     Err(error) => {
-                        this.client = None;
+                        if this
+                            .client
+                            .as_ref()
+                            .is_some_and(|client| !client.is_connected())
+                        {
+                            this.client = None;
+                        }
                         this.history_requests.clear();
                         this.scan_error = Some(match error.kind.as_str() {
                             "svn_unavailable" => svn_install_hint().to_string(),
@@ -865,7 +974,8 @@ impl SvnPanel {
                     this.schedule_refresh(discover, window, cx);
                 }
                 cx.notify();
-            });
+            })
+            .log_err();
         }));
         cx.notify();
     }
@@ -932,7 +1042,8 @@ impl SvnPanel {
             .and_then(|root| self.repository_selections.remove(root))
             .unwrap_or_default();
         self.prune_selection();
-        self.scroll.set_offset(gpui::point(px(0.), px(0.)));
+        self.change_list.invalidate();
+        self.change_list.scroll_to_top();
         self.last_output = None;
     }
 
@@ -978,8 +1089,10 @@ impl SvnPanel {
 
     fn clear_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_preview_request();
-        if let Some((pane, id)) = self.preview_tab.take() {
-            let _ = pane.update(cx, |pane, cx| {
+        if let Some((pane, id)) = self.preview_tab.take()
+            && let Some(pane) = pane.upgrade()
+        {
+            pane.update(cx, |pane, cx| {
                 if pane.is_active_preview_item(id)
                     && pane.preview_item().is_some_and(|item| !item.is_dirty(cx))
                 {
@@ -1027,21 +1140,34 @@ impl SvnPanel {
                 target: focus_path,
                 background,
             },
-            Output::RevisionReview { revision } => PreviewRequest::Revision {
-                id: Some(id),
-                root: root.clone().expect("revision review has a working copy"),
-                revision,
-                target: arguments
-                    .remove("path")
-                    .and_then(|path| path.as_str().map(str::to_owned)),
-                focused: focus_path.is_some(),
-                background,
-            },
+            Output::RevisionReview { revision } => {
+                let Some(root) = root.clone() else {
+                    self.show_status(t!("The SVN working copy is unavailable."), true, cx);
+                    return;
+                };
+                PreviewRequest::Revision {
+                    id: Some(id),
+                    root,
+                    revision,
+                    target: arguments
+                        .remove("path")
+                        .and_then(|path| path.as_str().map(str::to_owned)),
+                    focused: focus_path.is_some(),
+                    background,
+                }
+            }
             _ => PreviewRequest::Diff(id),
         });
+        let credentials = if background {
+            self.request_credentials("read", &params)
+        } else {
+            None
+        };
         cx.spawn_in(window, async move |panel, cx| {
             let result = if background {
-                client.request(id, "read", params).await
+                client
+                    .request_with_credentials(id, "read", params, credentials.as_ref())
+                    .await
             } else {
                 authentication::request(
                     &client,
@@ -1054,7 +1180,7 @@ impl SvnPanel {
                 )
                 .await
             };
-            let _ = panel
+            panel
                 .update_in(cx, |this, window, cx| {
                     if this.preview_generation != generation {
                         return;
@@ -1136,7 +1262,10 @@ impl SvnPanel {
         let text = util::truncate_and_trailoff(text.lines().next().unwrap_or_default(), 110);
         let workspace = self.workspace.clone();
         cx.defer(move |cx| {
-            let _ = workspace.update(cx, |workspace, cx| {
+            let Some(workspace) = workspace.upgrade() else {
+                return;
+            };
+            workspace.update(cx, |workspace, cx| {
                 let toast = StatusToast::new(text, cx, |toast, _| {
                     configure(
                         toast
@@ -1249,9 +1378,7 @@ impl SvnPanel {
     }
 
     fn needs_credentials(&self) -> bool {
-        self.error_kind.as_deref() == Some("authentication")
-            && self.repo().is_some()
-
+        self.error_kind.as_deref() == Some("authentication") && self.repo().is_some()
     }
 
     fn open_file(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -1280,7 +1407,7 @@ impl SvnPanel {
             window,
             async move |this, cx| {
                 if let Err(error) = task.await {
-                    let _ = this.update(cx, |this, cx| {
+                    this.update(cx, |this, cx| {
                         if this.preview_generation == generation {
                             this.set_error(
                                 t!("Open File"),
@@ -1293,7 +1420,8 @@ impl SvnPanel {
                             );
                             cx.notify();
                         }
-                    });
+                    })
+                    .log_err();
                 }
             },
         )));
@@ -1303,9 +1431,6 @@ impl SvnPanel {
         params["root"] = json!(root);
         if let Some(repo) = self.repos.iter().find(|repo| repo.copy.root == root) {
             params["expected_url"] = json!(repo.copy.url);
-        }
-        if let Some(credentials) = self.credentials.get(root) {
-            params["auth"] = json!(credentials);
         }
         params
     }
@@ -1318,7 +1443,7 @@ impl SvnPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.busy {
+        if self.busy || (self.confirmation_pending && method == "write") {
             return;
         }
         let Some(client) = self.client.clone() else {
@@ -1416,7 +1541,7 @@ impl SvnPanel {
                 cx,
             )
             .await;
-            let _ = this.update_in(cx, |this, window, cx| {
+            this.update_in(cx, |this, window, cx| {
                 if revision != this.revision {
                     return;
                 }
@@ -1436,6 +1561,13 @@ impl SvnPanel {
                             });
                         }
                         if history_changed && let Some(root) = &root {
+                            if switched
+                                && this.credentials.get(root).is_some_and(|stored| {
+                                    Some(stored.url.as_str()) != result["working_copy_url"].as_str()
+                                })
+                            {
+                                this.credentials.remove(root);
+                            }
                             this.invalidate_history_after_write(root, switched, window, cx);
                         }
                         if history_changed {
@@ -1450,8 +1582,14 @@ impl SvnPanel {
                     Err(error) if error.kind == "cancelled" => {}
                     Err(mut error) => {
                         if error.kind == "transport" {
-                            this.client = None;
-                            this.history_requests.clear();
+                            if this
+                                .client
+                                .as_ref()
+                                .is_none_or(|current| Arc::ptr_eq(current, &client))
+                            {
+                                this.client = None;
+                                this.history_requests.clear();
+                            }
                             if writes {
                                 error.kind = "uncertain".into();
                             }
@@ -1465,7 +1603,8 @@ impl SvnPanel {
                     this.schedule_refresh(discover, window, cx);
                 }
                 cx.notify();
-            });
+            })
+            .log_err();
         }));
         cx.notify();
     }
@@ -1589,9 +1728,7 @@ impl SvnPanel {
                                             panel.update(cx, |panel, cx| {
                                                 if panel.history.visible {
                                                     panel.history.visible = false;
-                                                    panel
-                                                        .scroll
-                                                        .set_offset(gpui::point(px(0.), px(0.)));
+                                                    panel.change_list.scroll_to_top();
                                                     cx.notify();
                                                 }
                                                 if let Some(root) = &root {
@@ -1683,6 +1820,7 @@ impl SvnPanel {
                         entries,
                         error: None,
                     };
+                    self.change_list.invalidate();
                 }
                 self.preload_history(false, window, cx);
                 self.prune_selection();
@@ -1724,7 +1862,7 @@ impl SvnPanel {
     }
 
     fn update_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || self.repos.is_empty() {
+        if self.busy || self.confirmation_pending || self.repos.is_empty() {
             return;
         }
         let Some(client) = self.client.clone() else {
@@ -1748,7 +1886,10 @@ impl SvnPanel {
             .iter()
             .map(|repo| {
                 let root = &repo.copy.root;
-                (root.clone(), self.repository_params(root, json!({"operation":"update"})))
+                (
+                    root.clone(),
+                    self.repository_params(root, json!({"operation":"update"})),
+                )
             })
             .collect::<Vec<_>>();
         // The window task exposes each current request ID to the cancel button.
@@ -1803,8 +1944,14 @@ impl SvnPanel {
                     Err(error) => {
                         if error.kind == "transport" {
                             this.update(cx, |panel, _| {
-                                panel.client = None;
-                                panel.history_requests.clear();
+                                if panel
+                                    .client
+                                    .as_ref()
+                                    .is_none_or(|current| Arc::ptr_eq(current, &client))
+                                {
+                                    panel.client = None;
+                                    panel.history_requests.clear();
+                                }
                             }).log_err();
                         }
                         report.push(format!("{}\n{}", root.display(), error.message));
@@ -1816,7 +1963,7 @@ impl SvnPanel {
                     }
                 }
             }
-            let _ = this.update_in(cx, |this, window, cx| {
+            this.update_in(cx, |this, window, cx| {
                 if this.revision != revision { return; }
                 this.busy = false;
                 this.operation_id = None;
@@ -1854,7 +2001,7 @@ impl SvnPanel {
                 }
                 this.refresh_editor_baselines(None, window, cx);
                 this.refresh(false, window, cx);
-            });
+            }).log_err();
         }));
         cx.notify();
     }
@@ -1874,6 +2021,7 @@ impl SvnPanel {
             changed |= updated;
         }
         if changed {
+            self.invalidate_selection_rows();
             self.cancel_commit_generation(cx);
         }
         self.active_path = Some(path);
@@ -1899,7 +2047,7 @@ fn svn_reported_conflicts(output: &str) -> bool {
 fn decode_error(error: serde_json::Error) -> rpc::Error {
     rpc::Error {
         kind: "protocol".into(),
-        message: format!("Invalid SVN provider response: {error}"),
+        message: format!("{}\n{error}", t!("Invalid SVN provider reply.")),
     }
 }
 
@@ -2019,58 +2167,80 @@ impl SvnPanel {
     ) {
         let selected = self.selected_root.clone();
         let working_copy_url = self.repo().map(|repo| repo.copy.url.clone());
-        let answer = window.prompt(
-            PromptLevel::Warning,
+        self.confirm_once(
             title.as_ref(),
-            Some(&detail),
-            &[t!("Continue").as_ref(), t!("Cancel").as_ref()],
+            &detail,
+            window,
             cx,
+            move |this, window, cx| {
+                if selected == this.selected_root
+                    && this.repo().map(|repo| &repo.copy.url) == working_copy_url.as_ref()
+                {
+                    this.run(method, params, output, window, cx);
+                }
+            },
         );
-        cx.spawn_in(window, async move |this, cx| {
-            if answer.await.ok() == Some(0) {
-                let _ = this.update_in(cx, |this, window, cx| {
-                    if selected == this.selected_root
-                        && this.repo().map(|repo| &repo.copy.url) == working_copy_url.as_ref()
-                    {
-                        this.run(method, params, output, window, cx);
-                    }
-                });
-            }
-        })
-        .detach();
     }
 
     fn confirm_all_updates(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let roots = self
+        let copies = self
             .repos
             .iter()
-            .map(|repo| repo.copy.root.clone())
+            .map(|repo| (repo.copy.root.clone(), repo.copy.url.clone()))
             .collect::<Vec<_>>();
-        let detail = roots
+        let detail = copies
             .iter()
-            .map(|path| path.display().to_string())
+            .map(|(path, _)| path.display().to_string())
             .collect::<Vec<_>>()
             .join("\n");
+        self.confirm_once(
+            &t!("Update All SVN Working Copies"),
+            &detail,
+            window,
+            cx,
+            move |this, window, cx| {
+                if this
+                    .repos
+                    .iter()
+                    .map(|repo| (&repo.copy.root, &repo.copy.url))
+                    .eq(copies.iter().map(|(root, url)| (root, url)))
+                {
+                    this.update_all(window, cx);
+                }
+            },
+        );
+    }
+
+    fn confirm_once(
+        &mut self,
+        title: &str,
+        detail: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        apply: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        if self.busy || self.confirmation_pending {
+            return;
+        }
+        self.confirmation_pending = true;
+        cx.notify();
         let answer = window.prompt(
             PromptLevel::Warning,
-            &t!("Update All SVN Working Copies"),
-            Some(&detail),
+            title,
+            Some(detail),
             &[t!("Continue").as_ref(), t!("Cancel").as_ref()],
             cx,
         );
         cx.spawn_in(window, async move |this, cx| {
-            if answer.await.ok() == Some(0) {
-                let _ = this.update_in(cx, |this, window, cx| {
-                    if this
-                        .repos
-                        .iter()
-                        .map(|repo| &repo.copy.root)
-                        .eq(roots.iter())
-                    {
-                        this.update_all(window, cx);
-                    }
-                });
-            }
+            let confirmed = answer.await.ok() == Some(0);
+            this.update_in(cx, |this, window, cx| {
+                this.confirmation_pending = false;
+                cx.notify();
+                if confirmed {
+                    apply(this, window, cx);
+                }
+            })
+            .ok();
         })
         .detach();
     }
@@ -2212,29 +2382,42 @@ impl SvnPanel {
         let Some(terminal) = workspace.read(cx).panel::<TerminalPanel>(cx) else {
             return;
         };
-        let binary = match provider.executable() {
-            Ok(binary) => binary,
-            Err(error) => {
-                self.set_error(title, error, None, cx);
-                return;
-            }
-        };
-        let terminal_task = SpawnInTerminal {
-            id: TaskId(format!("wu-plus-subversion:{operation}")),
-            full_label: title.to_string(),
-            label: title.to_string(),
-            cwd: self.selected_root.clone(),
-            reveal: RevealStrategy::Always,
-            use_new_terminal: true,
-            shell: Shell::WithArguments {
-                program: binary.to_string_lossy().into_owned(),
-                args: std::iter::once(operation.to_owned()).chain(args).collect(),
-                title_override: None,
-            },
-            ..Default::default()
-        };
-        let task = terminal.update(cx, |panel, cx| panel.spawn_task(&terminal_task, window, cx));
+        let cwd = self.selected_root.clone();
+        let provider = provider.clone();
+        let executable = cx.background_spawn({
+            let provider = provider.clone();
+            async move { provider.executable() }
+        });
         cx.spawn_in(window, async move |this, cx| {
+            let binary = executable.await;
+            let task = this.update_in(cx, |this, window, cx| {
+                if this.provider.as_ref() != Some(&provider) || this.selected_root != cwd {
+                    return None;
+                }
+                let binary = match binary {
+                    Ok(binary) => binary,
+                    Err(error) => {
+                        this.set_error(title, error, None, cx);
+                        return None;
+                    }
+                };
+                let terminal_task = SpawnInTerminal {
+                    id: TaskId(format!("wu-plus-subversion:{operation}")),
+                    full_label: title.to_string(),
+                    label: title.to_string(),
+                    cwd,
+                    reveal: RevealStrategy::Always,
+                    use_new_terminal: true,
+                    shell: Shell::WithArguments {
+                        program: binary.to_string_lossy().into_owned(),
+                        args: std::iter::once(operation.to_owned()).chain(args).collect(),
+                        title_override: None,
+                    },
+                    ..Default::default()
+                };
+                Some(terminal.update(cx, |panel, cx| panel.spawn_task(&terminal_task, window, cx)))
+            })?;
+            let Some(task) = task else { return Ok(()) };
             let terminal = task.await?;
             if refresh {
                 terminal

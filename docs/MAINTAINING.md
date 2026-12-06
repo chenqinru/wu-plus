@@ -13,9 +13,9 @@ scripts/wu.sh check
 scripts/wu.sh build
 ~~~
 
-Rust 工具链在 `rust-toolchain.toml` 中固定。`check` 检查当前源码并运行 SVN 集成测试，`build` 构建本地宿主二进制。如需包含 SVN 后台的 macOS DMG，运行 `scripts/wu.sh bundle`。本地和 CI 共用 Wu 原生的 `script/bundle-mac`，产物默认写入 `dist/`，可通过 `WU_PLUS_DIST_DIR` 调整。只需重建开发扩展时可直接运行 `scripts/package-plugin.sh`。
+Rust 工具链在 `rust-toolchain.toml` 中固定。`check` 检查当前源码并运行 SVN 集成测试，`build` 构建本地宿主二进制。如需包含 SVN 后台的 macOS DMG，运行 `scripts/wu.sh bundle`。本地和 CI 共用 Wu 原生的 `script/bundle-mac`，产物默认写入 `dist/`，可通过 `WU_PLUS_DIST_DIR` 调整。只需重建开发扩展时可直接运行 `scripts/package-plugin.sh`。SVN 协议版本变更后，需要同时重建宿主和开发扩展。
 
-用 Wu 打开仓库根目录，Apple Silicon 可选「调试 Wu Plus（Apple Silicon / SVN）」。启动前会构建宿主和扩展、准备 CodeLLDB，并用 `.build/dev-profile` 启动独立实例。调试准备也会将固定版本的 CodeLLDB 放进已存在的官方 Wu 数据目录，供 Wu 1.5.0 联网检查失败时从本地缓存加载。只调试宿主时，跨平台配置「Debug Wu Plus (CodeLLDB)」沿用 Wu 原生的 Cargo 构建与调试器查找方式。 [上游开发文档](https://zed.dev/docs/development)
+用 Wu 打开仓库根目录，Apple Silicon 可选「调试 Wu Plus（Apple Silicon / SVN）」。启动前会构建宿主和扩展、准备 CodeLLDB，并用 `.build/dev-profile` 启动独立实例。调试准备会将固定版本的 CodeLLDB 放入已存在的 Wu、Wu Plus 和仓库调试配置的适配器缓存。调试器使用上游的查找逻辑，可在联网检查失败时从本地缓存加载。只调试宿主时，跨平台配置「Debug Wu Plus (CodeLLDB)」沿用 Wu 原生的 Cargo 构建与调试器查找方式。 [上游开发文档](https://zed.dev/docs/development)
 
 ### 回归验收
 
@@ -33,11 +33,11 @@ SVN 测试使用临时仓库和本机 `svnserve`，覆盖提交范围、更新�
 
 | 工作流 | 用途 | 产物 |
 | --- | --- | --- |
-| **Wu Plus verify** | 手动运行，可用 `platform` 选择 `all`、`macos`、`linux` 或 `windows` | 内置 SVN 的开发验收包，保留 7 天 |
+| **Wu Plus verify** | 向 `main` 推送或提交 PR 时自动运行源码检查和回归测试。可手动选择 `all`、`macos`、`linux` 或 `windows` 打包验收 | 手动验收生成内置 SVN 的开发包，保留 7 天 |
 | **Wu Plus candidate** | 手动运行或定时检查后测试 SVN 并构建正式候选 | macOS Apple Silicon 与 Intel、Linux x86_64 与 ARM64、Windows x86_64 的候选包，各包均内置 SVN 后台 |
 | **Wu Plus publish** | 手动发布已验收的完整候选 | GitHub Releases 及应用内更新使用的正式资产 |
 
-快速验收默认运行 5 个构建任务，覆盖 macOS Apple Silicon 和 Intel、Linux x86_64 和 ARM64、Windows x86_64。每个任务先运行真实 SVN 集成测试，再打包 `Wu Plus Dev`，从 App、解压后的 Linux 包或实际安装的 Windows 目录验证内置 SVN 后台的协议握手和取消操作。验收构建省去远程服务端，macOS 使用临时签名并以 ZIP 提供。需要验证图形界面时，从运行详情的 **Artifacts** 下载对应包，在目标机器上用独立配置打开演示工作区。
+手动验收默认运行 5 个构建任务，覆盖 macOS Apple Silicon 和 Intel、Linux x86_64 和 ARM64、Windows x86_64。每个任务先运行真实 SVN 集成测试，再打包 `Wu Plus Dev`，从 App、解压后的 Linux 包或实际安装的 Windows 目录验证内置 SVN 后台的协议握手和取消操作。Windows 还会用同一安装包走一次应用内更新的暂存和替换流程。验收构建省去远程服务端，macOS 使用临时签名并以 ZIP 提供。需要验证图形界面时，从运行详情的 **Artifacts** 下载对应包，在目标机器上用独立配置打开演示工作区。
 
 macOS 解压 `Wu-Plus-Dev-arm64.zip` 或 `Wu-Plus-Dev-x86_64.zip` 后启动。
 

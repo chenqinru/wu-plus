@@ -1,3 +1,4 @@
+use cli::strip_wu_url_prefix;
 use editor::Editor;
 use gpui::{AppContext as _, DismissEvent, Entity, EventEmitter, Focusable, ReadGlobal, Styled};
 use i18n::t;
@@ -55,7 +56,7 @@ impl OpenUrlModal {
         }
 
         // Keep legacy Wu links available when opened from inside Wu Plus.
-        if url.starts_with("wu-plus://") || url.starts_with("wu://") || url.starts_with("wu-cli://") {
+        if strip_wu_url_prefix(&url).is_some() || url.starts_with("wu-cli://") {
             OpenListener::global(cx).open(RawOpenRequest {
                 urls: vec![url],
                 ..Default::default()

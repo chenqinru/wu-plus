@@ -3,13 +3,16 @@ use futures::future::WeakShared;
 use gpui::{
     DefiniteLength, ListAlignment, ListOffset, ListState, ScrollStrategy, SharedString, list,
 };
-use std::path::Path;
+use std::{collections::VecDeque, path::Path};
 use ui::{
     ColumnWidthConfig, CommonAnimationExt as _, ContextMenu, HighlightedLabel,
     RedistributableColumnsState, Table, TableInteractionState, TableResizeBehavior,
     WithScrollbar as _, right_click_menu,
 };
 use workspace::{Item, ItemNavHistory};
+
+const CACHED_PANEL_REVISIONS: usize = 500;
+const CACHED_REVISION_STATS: usize = 32;
 
 #[derive(Default)]
 pub(super) struct PanelHistory {
@@ -28,6 +31,7 @@ impl PanelHistory {
         self.filtered = None;
         if let Some(history) = root.and_then(|root| self.repositories.get_mut(root)) {
             history.interactive = false;
+            history.trim_cached_pages();
         }
     }
 
@@ -55,7 +59,6 @@ impl PanelHistory {
             self.repositories.get_mut(root)
         }
     }
-
 }
 
 #[derive(Default)]
@@ -197,7 +200,7 @@ struct ChangedPath {
 type HistoryTask = Task<Result<Page, rpc::Error>>;
 
 struct HistoryFetch {
-    client: Arc<rpc::Client>,
+    connection: Connection,
     params: Value,
     task: Shared<HistoryTask>,
 }
@@ -210,12 +213,16 @@ impl HistoryFetch {
         cx: &mut gpui::AsyncWindowContext,
     ) -> Result<Page, rpc::Error> {
         match self.task.await {
-            Err(error) if error.kind == "authentication"
-                && panel.read_with(cx, |panel, _| interactive(panel)).unwrap_or(false) =>
+            Err(error)
+                if error.kind == "authentication"
+                    && panel
+                        .read_with(cx, |panel, _| interactive(panel))
+                        .unwrap_or(false) =>
             {
+                let client = self.connection.await?;
                 let value = authentication::retry(
-                    &self.client,
-                    self.client.next_id(),
+                    &client,
+                    client.next_id(),
                     "read",
                     self.params,
                     error,
@@ -266,6 +273,56 @@ impl Requests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    async fn retrying_failed_history_starts_a_provider_connection(cx: &mut gpui::TestAppContext) {
+        let app_state = cx.update(workspace::AppState::test);
+        let project = project::Project::test(app_state.fs.clone(), [], cx).await;
+        let window = cx.add_window(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let panel = window
+            .update(cx, |_, window, cx| {
+                let workspace = cx.weak_entity();
+                cx.new(|cx| SvnPanel::new(workspace, project, None, window, cx))
+            })
+            .unwrap();
+        let executable = std::env::current_exe().unwrap().join("missing-provider");
+        let root = PathBuf::from("working-copy");
+        panel.update(cx, |panel, _| {
+            panel.enabled = true;
+            panel.provider = Some(Provider::Bundled(executable));
+            panel.selected_root = Some(root.clone());
+            panel.history.visible = true;
+            panel
+                .history
+                .repositories
+                .entry(root.clone())
+                .or_default()
+                .failed = true;
+        });
+
+        for _ in 0..2 {
+            window
+                .update(cx, |_, window, cx| {
+                    panel.update(cx, |panel, cx| {
+                        assert!(panel.client.is_none());
+                        assert!(panel.connecting.is_none());
+                        panel.load_history(false, window, cx);
+                        assert!(panel.connecting.is_some());
+                        let history = panel.history.active(&root).unwrap();
+                        assert!(history.loading.is_some());
+                        assert!(!history.failed);
+                    });
+                })
+                .unwrap();
+            cx.run_until_parked();
+            panel.read_with(cx, |panel, _| {
+                assert!(panel.connecting.is_none());
+                let history = panel.history.active(&root).unwrap();
+                assert!(history.loading.is_none());
+                assert!(history.failed);
+            });
+        }
+    }
 
     #[test]
     fn shares_matching_in_flight_history_until_invalidated() {
@@ -336,6 +393,38 @@ mod tests {
     }
 
     #[test]
+    fn inactive_history_restarts_pagination_at_the_first_discarded_revision() {
+        let root = Path::new("checkout");
+        let mut panel = PanelHistory::default();
+        let history = panel.repositories.entry(root.into()).or_default();
+        history.receive_in_panel(
+            Page {
+                revisions: (1..=CACHED_PANEL_REVISIONS as u64 + 2)
+                    .rev()
+                    .map(|revision| Revision {
+                        revision,
+                        author: String::new(),
+                        date: String::new(),
+                        message: String::new(),
+                        paths: Vec::new(),
+                    })
+                    .collect(),
+                next_before: None,
+            },
+            false,
+        );
+        history.selected = Some(1);
+        history.panel.expanded.insert(1);
+        panel.reset_view(Some(root));
+
+        let history = panel.active(root).expect("cached working copy history");
+        assert_eq!(history.entries.len(), CACHED_PANEL_REVISIONS);
+        assert_eq!(history.next_page(), Some(2));
+        assert_eq!(history.selected, None);
+        assert!(history.panel.expanded.is_empty());
+    }
+
+    #[test]
     fn refreshing_an_overlapping_page_keeps_older_rows_and_preserves_scroll_intent() {
         let page = |revisions: &[u64], next_before| Page {
             revisions: revisions
@@ -401,6 +490,27 @@ mod tests {
 }
 
 impl History {
+    fn trim_cached_pages(&mut self) {
+        if self.entries.len() <= CACHED_PANEL_REVISIONS {
+            return;
+        }
+        self.loading = None;
+        self.entries.truncate(CACHED_PANEL_REVISIONS);
+        self.next_before = self
+            .entries
+            .last()
+            .and_then(|entry| entry.revision.checked_sub(1))
+            .filter(|revision| *revision > 0);
+        let retained = |revision: &u64| {
+            self.entries
+                .binary_search_by(|entry| revision.cmp(&entry.revision))
+                .is_ok()
+        };
+        self.selected = self.selected.filter(retained);
+        self.panel.expanded.retain(retained);
+        self.panel.rebuild(&self.entries);
+    }
+
     fn invalidate(&mut self) {
         self.loaded = false;
         self.failed = false;
@@ -535,6 +645,9 @@ impl SvnPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.busy || (!interactive && !self.has_provider_connection()) {
+            return;
+        }
         let Some(root) = self.selected_root.clone() else {
             return;
         };
@@ -555,12 +668,21 @@ impl SvnPanel {
         history.failed = false;
         history.interactive = interactive;
         history.loading = Some(cx.spawn_in(window, async move |this, cx| {
-            let result = fetch.load(&this, |panel| {
-                panel.selected_root.as_ref() == Some(&root)
-                    && panel.history.visible
-                    && filtered == panel.history.filtered.is_some()
-                    && panel.history.active(&root).is_some_and(|history| history.interactive)
-            }, cx).await;
+            let result = fetch
+                .load(
+                    &this,
+                    |panel| {
+                        panel.selected_root.as_ref() == Some(&root)
+                            && panel.history.visible
+                            && filtered == panel.history.filtered.is_some()
+                            && panel
+                                .history
+                                .active(&root)
+                                .is_some_and(|history| history.interactive)
+                    },
+                    cx,
+                )
+                .await;
             this.update_in(cx, |this, _, cx| {
                 let selected = this.selected_root.as_ref() == Some(&root);
                 if filtered && !selected {
@@ -599,23 +721,36 @@ impl SvnPanel {
         root: &Path,
         path: &str,
         before: Option<&str>,
-        cx: &App,
+        cx: &mut Context<Self>,
     ) -> Option<HistoryFetch> {
-        let client = self.client.clone()?;
+        let connection = self.connection(cx)?;
         let before = before.filter(|revision| *revision != "HEAD");
         let params = self.repository_params(
             root,
             json!({"operation":"history", "path":path, "before":before}),
         );
+        let credentials = self.request_credentials("read", &params);
         let task = self.history_requests.share(root, path, before, || {
-            let client = client.clone();
+            let connection = connection.clone();
             let params = params.clone();
             cx.background_spawn(async move {
-                let value = client.request(client.next_id(), "read", params).await?;
+                let client = connection.await?;
+                let value = client
+                    .request_with_credentials(
+                        client.next_id(),
+                        "read",
+                        params,
+                        credentials.as_ref(),
+                    )
+                    .await?;
                 serde_json::from_value(value).map_err(decode_error)
             })
         });
-        Some(HistoryFetch { client, params, task })
+        Some(HistoryFetch {
+            connection,
+            params,
+            task,
+        })
     }
 
     pub(super) fn discard_history_for(&mut self, root: &Path) {
@@ -624,7 +759,7 @@ impl SvnPanel {
         if self.selected_root.as_deref() == Some(root) {
             self.history.filtered = None;
             if self.history.visible {
-                self.scroll.set_offset(gpui::point(px(0.), px(0.)));
+                self.change_list.scroll_to_top();
             }
         }
     }
@@ -691,7 +826,9 @@ impl SvnPanel {
             })
             .collect::<Vec<_>>();
         for (log, path) in logs {
-            if let Some(task) = self.request_history(root, &path, None, cx) {
+            if self.has_provider_connection()
+                && let Some(task) = self.request_history(root, &path, None, cx)
+            {
                 log.update(cx, |log, cx| log.load(task, false, false, window, cx));
             }
         }
@@ -709,18 +846,20 @@ impl SvnPanel {
             .unwrap_or(root.as_os_str())
             .to_string_lossy()
             .into_owned();
-        workspace.update(cx, |workspace, cx| {
-            let existing = workspace.items_of_type::<LogView>(cx).find(|log| {
-                let log = log.read(cx);
-                log.root == root && log.path == path
-            });
-            if let Some(existing) = existing {
+        let existing = workspace.read(cx).items_of_type::<LogView>(cx).find(|log| {
+            let log = log.read(cx);
+            log.root == root && log.path == path
+        });
+        if let Some(existing) = existing {
+            workspace.update(cx, |workspace, cx| {
                 workspace.activate_item(&existing, true, true, window, cx);
-                return;
-            }
-            let Some(task) = self.request_history(&root, &path, None, cx) else {
-                return;
-            };
+            });
+            return;
+        }
+        let Some(task) = self.request_history(&root, &path, None, cx) else {
+            return;
+        };
+        workspace.update(cx, |workspace, cx| {
             let log = cx.new(|cx| LogView::new(panel, root, path, name, window, cx));
             log.update(cx, |log, cx| log.load(task, false, true, window, cx));
             let search = log.read(cx).search.focus_handle(cx);
@@ -859,12 +998,11 @@ impl SvnPanel {
                 })
                 .on_click(cx.listener(move |this, _, window, cx| {
                     if this.busy
-                        || (this.history.visible == history
-                            && this.history.filtered.is_none())
+                        || (this.history.visible == history && this.history.filtered.is_none())
                     {
                         return;
                     }
-                    this.scroll.set_offset(gpui::point(px(0.), px(0.)));
+                    this.change_list.scroll_to_top();
                     this.history.reset_view(this.selected_root.as_deref());
                     this.history.visible = history;
                     this.focus.focus(window, cx);
@@ -1021,7 +1159,7 @@ impl SvnPanel {
                 .when(failed && !loading, |placeholder| {
                     placeholder.child(
                         Button::new("svn-retry-empty-history", t!("Retry"))
-                            .disabled(self.busy || self.client.is_none())
+                            .disabled(self.busy)
                             .on_click(cx.listener(|panel, _, window, cx| {
                                 panel.load_history(false, window, cx)
                             })),
@@ -1174,7 +1312,7 @@ impl SvnPanel {
             let diffable =
                 changed.kind != "dir" && matches!(action.as_str(), "A" | "D" | "M" | "R");
             return h_flex()
-                .id(("svn-history-change", path_index))
+                .id(format!("svn-history-change-{revision}-{path_index}"))
                 .h(rems(1.75))
                 .w_full()
                 .min_w_0()
@@ -1365,6 +1503,7 @@ struct LogView {
     history: History,
     search: Entity<Editor>,
     query: String,
+    matches: Vec<usize>,
     case_sensitive: bool,
     error: Option<String>,
     table: Entity<TableInteractionState>,
@@ -1372,7 +1511,7 @@ struct LogView {
     details_scroll: ScrollHandle,
     tree_view: bool,
     collapsed_paths: BTreeSet<String>,
-    stats: BTreeMap<u64, Option<DiffStat>>,
+    stats: VecDeque<(u64, Option<DiffStat>)>,
     stats_error: Option<String>,
     stats_request: Option<(Arc<rpc::Client>, u64, Task<()>)>,
     _search_event: Subscription,
@@ -1393,10 +1532,14 @@ impl LogView {
             search.set_placeholder_text(t!("Search SVN revisions…").as_ref(), window, cx);
             search
         });
-        let subscription = cx.observe(&search, |this, search, cx| {
+        let subscription = cx.subscribe(&search, |this, search, event, cx| {
+            if !matches!(event, editor::EditorEvent::BufferEdited) {
+                return;
+            }
             let query = search.read(cx).text(cx).trim().to_owned();
             if this.query != query {
                 this.query = query;
+                this.update_matches();
                 cx.notify();
             }
         });
@@ -1426,6 +1569,7 @@ impl LogView {
             history: History::default(),
             search,
             query: String::new(),
+            matches: Vec::new(),
             case_sensitive: false,
             error: None,
             table,
@@ -1433,7 +1577,7 @@ impl LogView {
             details_scroll: ScrollHandle::new(),
             tree_view: true,
             collapsed_paths: BTreeSet::new(),
-            stats: BTreeMap::new(),
+            stats: VecDeque::new(),
             stats_error: None,
             stats_request: None,
             _search_event: subscription,
@@ -1469,22 +1613,27 @@ impl LogView {
         let panel = self.panel.clone();
         self.history.loading = Some(cx.spawn_in(window, async move |this, cx| {
             let result = fetch.load(&panel, |_| interactive, cx).await;
-            let _ = this.update_in(cx, |this, _, cx| {
+            this.update_in(cx, |this, _, cx| {
                 this.history.loading = None;
                 match result {
-                    Ok(page) => this.history.receive(page, append),
+                    Ok(page) => {
+                        this.history.receive(page, append);
+                        this.update_matches();
+                    }
                     Err(error) if error.kind == "cancelled" => {}
                     Err(error) => this.error = Some(error.message),
                 }
                 cx.notify();
-            });
+            })
+            .log_err();
         }));
         cx.notify();
     }
 
-    fn matching_rows(&self) -> Vec<usize> {
+    fn update_matches(&mut self) {
+        self.matches.clear();
         if self.query.is_empty() {
-            return Vec::new();
+            return;
         }
         let query = if self.case_sensitive {
             self.query.clone()
@@ -1498,26 +1647,28 @@ impl LogView {
                 text.to_lowercase().contains(&query)
             }
         };
-        self.history
-            .entries
-            .iter()
-            .enumerate()
-            .filter_map(|(index, entry)| {
-                (contains(&format!("r{}", entry.revision))
-                    || contains(&entry.message)
-                    || contains(&entry.author)
-                    || entry.paths.iter().any(|path| contains(&path.path)))
-                .then_some(index)
-            })
-            .collect()
+        self.matches
+            .extend(
+                self.history
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, entry)| {
+                        (contains(&format!("r{}", entry.revision))
+                            || contains(&entry.message)
+                            || contains(&entry.author)
+                            || entry.paths.iter().any(|path| contains(&path.path)))
+                        .then_some(index)
+                    }),
+            );
     }
 
     fn selected_row(&self) -> Option<usize> {
         let selected = self.history.selected?;
         self.history
             .entries
-            .iter()
-            .position(|entry| entry.revision == selected)
+            .binary_search_by(|entry| selected.cmp(&entry.revision))
+            .ok()
     }
 
     fn select_row(
@@ -1546,7 +1697,7 @@ impl LogView {
     }
 
     fn move_match(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let matches = self.matching_rows();
+        let matches = &self.matches;
         let Some((first, last)) = matches.first().zip(matches.last()) else {
             return;
         };
@@ -1572,6 +1723,13 @@ impl LogView {
         }
     }
 
+    fn cached_stats(&self, revision: u64) -> Option<Option<DiffStat>> {
+        self.stats
+            .iter()
+            .find(|(cached, _)| *cached == revision)
+            .map(|(_, stats)| *stats)
+    }
+
     fn close_details(&mut self, cx: &mut Context<Self>) {
         self.history.selected = None;
         self.cancel_stats();
@@ -1584,16 +1742,20 @@ impl LogView {
         };
         self.cancel_stats();
         self.stats_error = None;
-        if self.stats.contains_key(&revision) {
+        if let Some(index) = self.stats.iter().position(|(key, _)| *key == revision)
+            && let Some(entry) = self.stats.remove(index)
+        {
+            self.stats.push_front(entry);
             return;
         }
-        let Ok(Some((client, params))) = self.panel.read_with(cx, |panel, _| {
+        let Ok(Some((client, params, credentials))) = self.panel.read_with(cx, |panel, _| {
             let client = panel.client.clone()?;
             let params = panel.repository_params(
                 &self.root,
                 json!({"operation":"revision_review","revision":revision}),
             );
-            Some((client, params))
+            let credentials = panel.request_credentials("read", &params);
+            Some((client, params, credentials))
         }) else {
             return;
         };
@@ -1601,7 +1763,9 @@ impl LogView {
         let task = cx.background_spawn({
             let client = client.clone();
             async move {
-                let result = client.request(id, "read", params).await?;
+                let result = client
+                    .request_with_credentials(id, "read", params, credentials.as_ref())
+                    .await?;
                 serde_json::from_value::<Option<DiffStat>>(result["stats"].clone())
                     .map_err(decode_error)
             }
@@ -1611,7 +1775,7 @@ impl LogView {
             id,
             cx.spawn_in(window, async move |this, cx| {
                 let result = task.await;
-                let _ = this.update(cx, |this, cx| {
+                this.update(cx, |this, cx| {
                     if this.history.selected != Some(revision)
                         || !this
                             .stats_request
@@ -1623,12 +1787,14 @@ impl LogView {
                     this.stats_request = None;
                     match result {
                         Ok(stats) => {
-                            this.stats.insert(revision, stats);
+                            this.stats.push_front((revision, stats));
+                            this.stats.truncate(CACHED_REVISION_STATS);
                         }
                         Err(error) => this.stats_error = Some(error.message),
                     }
                     cx.notify();
-                });
+                })
+                .log_err();
             }),
         ));
     }
@@ -1639,20 +1805,16 @@ impl LogView {
         }
     }
 
-    fn open_commit(
-        &self,
-        revision: u64,
-        file: Option<String>,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
+    fn open_commit(&self, revision: u64, file: Option<String>, window: &mut Window, cx: &mut App) {
         let panel = self.panel.clone();
         let root = self.root.clone();
         // Pane activation deactivates the current item, which may be this log.
         window.defer(cx, move |window, cx| {
-            let _ = panel.update(cx, |panel, cx| {
-                panel.open_revision(root, revision, file, window, cx);
-            });
+            panel
+                .update(cx, |panel, cx| {
+                    panel.open_revision(root, revision, file, window, cx);
+                })
+                .log_err();
         });
     }
 
@@ -1671,9 +1833,11 @@ impl LogView {
                 ui::ContextMenuEntry::new(t!("View Commit"))
                     .disabled(!available)
                     .handler(move |window, cx| {
-                        let _ = panel.update(cx, |panel, cx| {
-                            panel.open_revision(root.clone(), revision, None, window, cx);
-                        });
+                        panel
+                            .update(cx, |panel, cx| {
+                                panel.open_revision(root.clone(), revision, None, window, cx);
+                            })
+                            .log_err();
                     }),
             )
             .separator()
@@ -1848,16 +2012,13 @@ impl LogView {
                                     })),
                             ),
                     )
-                    .when_some(
-                        self.stats.get(&revision).copied().flatten(),
-                        |row, stats| {
-                            row.child(ui::DiffStat::new(
-                                "svn-revision-stat",
-                                stats.added,
-                                stats.deleted,
-                            ))
-                        },
-                    )
+                    .when_some(self.cached_stats(revision).flatten(), |row, stats| {
+                        row.child(ui::DiffStat::new(
+                            "svn-revision-stat",
+                            stats.added,
+                            stats.deleted,
+                        ))
+                    })
                     .when(self.stats_request.is_some(), |row| {
                         row.child(
                             Icon::new(IconName::LoadCircle)
@@ -1867,7 +2028,8 @@ impl LogView {
                         )
                     })
                     .when(
-                        self.stats.contains_key(&revision) && self.stats[&revision].is_none(),
+                        self.cached_stats(revision)
+                            .is_some_and(|stats| stats.is_none()),
                         |row| row.child(Label::new("—").size(LabelSize::Small).color(Color::Muted)),
                     )
                     .when_some(self.stats_error.clone(), |row, error| {
@@ -2054,14 +2216,10 @@ impl LogView {
                 ContextMenu::build(window, cx, |menu, _, _| {
                     menu.when(openable, |menu| {
                         menu.entry(t!("View Diff"), None, move |window, cx| {
-                            let _ = log.update(cx, |log, cx| {
-                                log.open_commit(
-                                    revision,
-                                    Some(path.clone()),
-                                    window,
-                                    cx,
-                                );
-                            });
+                            log.update(cx, |log, cx| {
+                                log.open_commit(revision, Some(path.clone()), window, cx);
+                            })
+                            .log_err();
                         })
                     })
                     .entry(t!("Copy Path"), None, move |_, cx| {
@@ -2075,10 +2233,10 @@ impl LogView {
 
     fn search_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.theme().colors();
-        let matches = self.matching_rows();
+        let matches = &self.matches;
         let selection = self
             .selected_row()
-            .and_then(|index| matches.iter().position(|&row| row == index))
+            .and_then(|index| matches.binary_search(&index).ok())
             .map_or(0, |position| position + 1);
         let no_matches = matches.is_empty();
         let search_focus = self.search.focus_handle(cx);
@@ -2110,6 +2268,7 @@ impl LogView {
                             .tooltip(Tooltip::text(t!("Match Case Sensitivity")))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.case_sensitive = !this.case_sensitive;
+                                this.update_matches();
                                 this.search.focus_handle(cx).focus(window, cx);
                                 cx.notify();
                             })),
@@ -2345,13 +2504,14 @@ impl Render for LogView {
                         row.hover(move |row| row.bg(hover.opacity(0.6)))
                     })
                     .on_click(move |event, window, cx| {
-                        let _ = log.update(cx, |log, cx| {
+                        log.update(cx, |log, cx| {
                             log.focus.focus(window, cx);
                             log.select_row(index, false, window, cx);
                             if event.click_count() > 1 {
                                 log.open_selected_revision(window, cx);
                             }
-                        });
+                        })
+                        .log_err();
                     });
                 right_click_menu(("svn-log-revision-menu", index))
                     .maybe_menu(move |window, cx| {

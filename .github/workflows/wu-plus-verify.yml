@@ -1,6 +1,9 @@
 name: Wu Plus verify
 
 on:
+  push:
+    branches: [main]
+  pull_request:
   workflow_dispatch:
     inputs:
       platform:
@@ -33,6 +36,88 @@ env:
   ZED_RELEASE_CHANNEL: dev
 
 jobs:
+  checks-linux:
+    name: Check source and tests (Linux)
+    if: github.event_name != 'workflow_dispatch'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    env:
+      CC: clang
+      CXX: clang++
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install dependencies
+        run: |
+          script/linux
+          sudo apt-get install -y shellcheck subversion
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: wu-plus-checks-linux
+          cache-bin: false
+          workspaces: |
+            .
+            plugin
+      - name: Check shell scripts
+        run: script/shellcheck-scripts
+      - name: Check translations
+        run: script/check-translations --strings-only
+      - name: Lint Subversion backend
+        run: script/clippy --locked --manifest-path plugin/Cargo.toml -p wu-plus-subversion-provider
+      - name: Test Subversion backend
+        run: cargo test --locked --manifest-path plugin/Cargo.toml
+      - name: Lint affected host crates
+        run: >-
+          script/clippy --config .cargo/bundle-config.toml --locked
+          --features workspace/test-support
+          -p auto_update -p auto_update_helper -p workspace -p paths -p release_channel -p cli
+          -p wu -p editor -p git_ui
+      - name: Test update, workspace, release, path and CLI crates
+        run: >-
+          cargo --config .cargo/bundle-config.toml test --locked --release
+          --features workspace/test-support
+          -p auto_update -p auto_update_helper -p workspace -p release_channel -p paths -p cli
+      - name: Test the Subversion panel
+        run: cargo --config .cargo/bundle-config.toml test --locked --release -p wu --bin wu svn_panel
+
+  checks-macos:
+    name: Test Subversion backend (macOS)
+    if: github.event_name != 'workflow_dispatch'
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install Subversion
+        run: |
+          brew install subversion
+          printf '%s/bin\n' "$(brew --prefix subversion)" >> "$GITHUB_PATH"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: wu-plus-checks-svn-macos
+          cache-bin: false
+          workspaces: plugin
+      - name: Test Subversion backend
+        run: cargo test --locked --manifest-path plugin/Cargo.toml
+
+  checks-windows:
+    name: Test update helper (Windows)
+    if: github.event_name != 'workflow_dispatch'
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: wu-plus-checks-windows-x86_64
+          cache-bin: false
+      - name: Test Windows update operations
+        run: cargo test --locked --target x86_64-pc-windows-msvc -p auto_update_helper
+
   verify-macos:
     name: Verify macOS (${{ matrix.arch }})
     if: inputs.platform == 'all' || inputs.platform == 'macos'
@@ -183,10 +268,11 @@ jobs:
       - name: Build verification installer
         run: script/bundle-windows.ps1 -Architecture x86_64 -AppOnly
       - name: Verify the SVN sidebar action on Windows
-        run: cargo --config .cargo/bundle-config.toml test --locked --release -p wu --bin wu test_svn_panel_toggle_action_is_registered
-      - name: Verify the installer with built-in Subversion
+        run: cargo --config .cargo/bundle-config.toml test --locked --release --target x86_64-pc-windows-msvc -p wu --bin wu svn_panel
+      - name: Verify the installer and in-app update with built-in Subversion
         timeout-minutes: 5
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           $installer = 'target/Wu-Plus-Dev-x86_64.exe'
           Move-Item -Path 'target/Wu-Plus-x86_64.exe' -Destination $installer
           $app = Join-Path $env:RUNNER_TEMP 'Wu Plus Dev'
@@ -202,6 +288,25 @@ jobs:
           if (-not (Test-Path "$app\Wu.exe" -PathType Leaf)) { throw 'Wu.exe is missing from the installation' }
           $env:WU_PLUS_VERIFY_PROVIDER = Join-Path $app 'wu-plus-subversion-provider.exe'
           cargo test --locked --manifest-path plugin/Cargo.toml --test real_svn -- provider_handshake_and_cancellation_use_stdio --exact
+          cargo test --locked --manifest-path plugin/Cargo.toml --test real_svn -- installed_provider_supports_unicode_working_copy_and_temp_paths --exact
+
+          $providerHash = (Get-FileHash $env:WU_PLUS_VERIFY_PROVIDER).Hash
+          $svnHash = (Get-FileHash "$app\subversion\svn.exe").Hash
+          [IO.File]::WriteAllText($env:WU_PLUS_VERIFY_PROVIDER, 'old provider')
+          [IO.File]::WriteAllText("$app\subversion\obsolete.dll", 'old client library')
+          $setup = Start-Process -FilePath $installer -ArgumentList ($arguments + '/update=true') -Wait -PassThru
+          if ($setup.ExitCode -ne 0) {
+            if (Test-Path $log) { Get-Content $log -Tail 50 }
+            throw "Wu Plus Dev update staging exited with code $($setup.ExitCode)"
+          }
+          if (-not (Test-Path "$app\updates\versions.txt" -PathType Leaf)) { throw 'The pending update flag is missing' }
+          if ((Get-FileHash "$app\install\wu-plus-subversion-provider.exe").Hash -ne $providerHash) { throw 'The new provider was not staged' }
+          if ([IO.File]::ReadAllText($env:WU_PLUS_VERIFY_PROVIDER) -ne 'old provider') { throw 'The live provider changed before the update helper ran' }
+          Start-Process -FilePath "$app\tools\auto_update_helper.exe" -ArgumentList '--launch=false' -Wait
+          if ((Get-FileHash $env:WU_PLUS_VERIFY_PROVIDER).Hash -ne $providerHash) { throw 'The SVN provider did not update' }
+          if ((Get-FileHash "$app\subversion\svn.exe").Hash -ne $svnHash) { throw 'The SVN client did not update' }
+          if (Test-Path "$app\subversion\obsolete.dll") { throw 'The previous SVN client directory was not replaced' }
+          if (Test-Path "$app\updates\versions.txt") { throw 'The pending update flag was not cleared' }
           cargo test --locked --manifest-path plugin/Cargo.toml --test real_svn -- installed_provider_supports_unicode_working_copy_and_temp_paths --exact
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

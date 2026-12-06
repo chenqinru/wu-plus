@@ -3,6 +3,37 @@ use futures::channel::oneshot;
 use gpui::{AsyncWindowContext, DismissEvent, Render};
 use workspace::ModalView;
 
+struct EnteredCredentials {
+    credentials: Credentials,
+    remember: bool,
+}
+
+fn request_uses_credentials(method: &str, params: &Value) -> bool {
+    let operation = params["operation"].as_str();
+    match method {
+        "status" => params["remote"].as_bool() == Some(true),
+        "read" => match operation {
+            Some("diff") => params["revision"].is_string(),
+            Some("history" | "revision_review" | "blame" | "branches" | "switch_targets") => true,
+            _ => false,
+        },
+        "write" => matches!(
+            operation,
+            Some(
+                "checkout"
+                    | "update"
+                    | "commit"
+                    | "copy_branch"
+                    | "switch"
+                    | "merge"
+                    | "lock"
+                    | "unlock"
+            )
+        ),
+        _ => false,
+    }
+}
+
 pub(super) async fn request(
     client: &Arc<rpc::Client>,
     id: u64,
@@ -12,9 +43,43 @@ pub(super) async fn request(
     current: impl Fn(&SvnPanel, &App) -> bool,
     cx: &mut AsyncWindowContext,
 ) -> Result<Value, rpc::Error> {
-    let result = client.request(id, method, params.clone()).await;
+    let credentials = panel
+        .read_with(cx, |panel, cx| {
+            current(panel, cx)
+                .then(|| panel.request_credentials(method, &params))
+                .flatten()
+        })
+        .ok()
+        .flatten();
+    let result = client
+        .request_with_credentials(id, method, params.clone(), credentials.as_ref())
+        .await;
+    drop(credentials);
     match result {
         Err(error) => retry(client, id, method, params, error, panel, current, cx).await,
+        Ok(value)
+            if method == "read"
+                && params["operation"] == "conflict"
+                && value["tree_preview_error"]["kind"] == "authentication" =>
+        {
+            // Only a specific tree conflict may fetch a file from the server.
+            // Send credentials once the provider confirms that remote read is needed.
+            let credentials = panel
+                .read_with(cx, |panel, cx| {
+                    current(panel, cx)
+                        .then(|| panel.credentials_for(&params))
+                        .flatten()
+                })
+                .ok()
+                .flatten();
+            if let Some(credentials) = credentials {
+                client
+                    .request_with_credentials(id, method, params, Some(&credentials))
+                    .await
+            } else {
+                Ok(value)
+            }
+        }
         Ok(value) => Ok(value),
     }
 }
@@ -23,7 +88,7 @@ pub(super) async fn retry(
     client: &Arc<rpc::Client>,
     id: u64,
     method: &str,
-    mut params: Value,
+    params: Value,
     error: rpc::Error,
     panel: &WeakEntity<SvnPanel>,
     current: impl Fn(&SvnPanel, &App) -> bool,
@@ -35,7 +100,7 @@ pub(super) async fn retry(
     } else {
         error.kind == "authentication"
     };
-    if !can_retry {
+    if !can_retry || !request_uses_credentials(method, &params) {
         return Err(operation_error(error, writes));
     }
 
@@ -54,18 +119,22 @@ pub(super) async fn retry(
         .ok()
         .flatten()
         .ok_or_else(cancelled)?;
-    let repository_url = params["expected_url"].as_str().map(str::to_owned);
+    let expected_url = params["expected_url"].as_str().map(str::to_owned);
+    let checkout = method == "write" && params["operation"] == "checkout";
+    let switched = method == "write" && params["operation"] == "switch";
     let target = params["url"]
         .as_str()
         .or(params["source"].as_str())
-        .or(repository_url.as_deref())
+        .or(expected_url.as_deref())
         .or_else(|| root.as_deref().and_then(Path::to_str))
         .unwrap_or_default()
         .to_owned();
-    let username = params["auth"]["username"]
-        .as_str()
-        .unwrap_or_default()
-        .to_owned();
+    let username = panel
+        .read_with(cx, |panel, _| panel.credentials_for(&params))
+        .ok()
+        .flatten()
+        .map(|credentials| credentials.username)
+        .unwrap_or_default();
     let title = if method == "status" {
         t!("Check Remote Status")
     } else {
@@ -108,39 +177,88 @@ pub(super) async fn retry(
             operation_error(error, writes)
         });
     }
-    let credentials = receiver.await.ok().flatten().ok_or_else(cancelled)?;
+    let EnteredCredentials {
+        mut credentials,
+        remember,
+    } = receiver.await.ok().flatten().ok_or_else(cancelled)?;
     if !panel.read_with(cx, still_current).unwrap_or(false) {
         return Err(cancelled());
     }
 
-    params["auth"] = json!(&credentials);
     let result = client
-        .request(id, method, params)
+        .request_with_credentials(id, method, params, Some(&credentials))
         .await
         .map_err(|error| operation_error(error, writes))?;
-    if let Some(root) = root.or_else(|| result["destination"].as_str().map(PathBuf::from)) {
+    let target_root = root
+        .clone()
+        .or_else(|| result["destination"].as_str().map(PathBuf::from));
+    let target_url = if checkout || switched {
+        result["working_copy_url"].as_str().map(str::to_owned)
+    } else {
+        expected_url.clone()
+    };
+    let repository = target_root.zip(target_url);
+    if remember && panel.read_with(cx, still_current).unwrap_or(false) {
+        let saved = if let Some((root, url)) = &repository {
+            save(client, root, url, &credentials, checkout).await
+        } else {
+            Err(rpc::Error {
+                kind: "keychain".into(),
+                message: t!("The SVN working copy URL is unavailable.").to_string(),
+            })
+        };
+        credentials.password = None;
+        if let Err(error) = saved {
+            panel
+                .update(cx, |panel, cx| {
+                    if still_current(panel, cx) {
+                        panel.show_output_status(
+                            t!("Could not save SVN password to Keychain"),
+                            error.message,
+                            true,
+                            cx,
+                        );
+                    }
+                })
+                .log_err();
+        }
+    }
+    if let Some((root, url)) = repository {
         panel
             .update(cx, |panel, cx| {
                 if still_current(panel, cx)
-                    && repository_url.as_ref().is_none_or(|url| {
-                        panel
-                            .repos
-                            .iter()
-                            .any(|repo| repo.copy.root == root && &repo.copy.url == url)
-                    })
+                    && (checkout
+                        || panel.repos.iter().any(|repo| {
+                            repo.copy.root == root
+                                && expected_url.as_deref() == Some(repo.copy.url.as_str())
+                        }))
                 {
-                    panel.credentials.insert(
-                        root,
-                        Credentials {
-                            remember: false,
-                            ..credentials
-                        },
-                    );
+                    panel
+                        .credentials
+                        .insert(root, RepositoryCredentials { url, credentials });
                 }
             })
             .log_err();
     }
     Ok(result)
+}
+
+async fn save(
+    client: &rpc::Client,
+    root: &Path,
+    url: &str,
+    credentials: &Credentials,
+    checkout: bool,
+) -> Result<(), rpc::Error> {
+    client
+        .request_with_credentials(
+            client.next_id(),
+            "save_credentials",
+            json!({"root":root, "expected_url":url, "checkout":checkout}),
+            Some(credentials),
+        )
+        .await
+        .map(|_| ())
 }
 
 fn operation_error(mut error: rpc::Error, writes: bool) -> rpc::Error {
@@ -193,6 +311,21 @@ pub(super) fn operation_label(operation: Option<&str>) -> SharedString {
 }
 
 impl SvnPanel {
+    fn credentials_for(&self, params: &Value) -> Option<Credentials> {
+        let root = Path::new(params["root"].as_str()?);
+        let url = params["expected_url"].as_str()?;
+        let stored = self.credentials.get(root)?;
+        (stored.url == url).then(|| stored.credentials.clone())
+    }
+
+    pub(super) fn request_credentials(&self, method: &str, params: &Value) -> Option<Credentials> {
+        if request_uses_credentials(method, params) {
+            self.credentials_for(params)
+        } else {
+            None
+        }
+    }
+
     pub(super) fn manage_credentials(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(repo) = self.repo() else {
             return;
@@ -202,8 +335,10 @@ impl SvnPanel {
         let username = self
             .credentials
             .get(&root)
-            .map(|credentials| credentials.username.clone())
+            .filter(|stored| stored.url == target)
+            .map(|stored| stored.credentials.username.clone())
             .unwrap_or_default();
+        let provider = self.provider.clone();
         let workspace = self.workspace.clone();
         let (sender, receiver) = oneshot::channel();
         window.defer(cx, {
@@ -227,15 +362,55 @@ impl SvnPanel {
             }
         });
         cx.spawn_in(window, async move |this, cx| {
-            let Some(credentials) = receiver.await.ok().flatten() else {
+            let Some(EnteredCredentials {
+                mut credentials,
+                remember,
+            }) = receiver.await.ok().flatten()
+            else {
                 return;
             };
+            let still_current = |panel: &SvnPanel, _: &App| {
+                panel.provider == provider
+                    && panel
+                        .repos
+                        .iter()
+                        .any(|repo| repo.copy.root == root && repo.copy.url == target)
+            };
+            if remember {
+                let Ok(Some(connection)) = this.update(cx, |panel, cx| {
+                    if still_current(panel, cx) {
+                        panel.connection(cx)
+                    } else {
+                        None
+                    }
+                }) else {
+                    return;
+                };
+                let saved = match connection.await {
+                    Ok(client) if this.read_with(cx, still_current).unwrap_or(false) => {
+                        save(&client, &root, &target, &credentials, false).await
+                    }
+                    Ok(_) => return,
+                    Err(error) => Err(error),
+                };
+                credentials.password = None;
+                if let Err(error) = saved {
+                    this.update(cx, |panel, cx| {
+                        if still_current(panel, cx) {
+                            panel.show_output_status(
+                                t!("Could not save SVN password to Keychain"),
+                                error.message,
+                                true,
+                                cx,
+                            );
+                        }
+                    })
+                    .log_err();
+                    return;
+                }
+            }
             this.update_in(cx, |panel, window, cx| {
-                if !panel
-                    .repos
-                    .iter()
-                    .any(|repo| repo.copy.root == root && repo.copy.url == target)
-                {
+                if !still_current(panel, cx) {
                     return;
                 }
                 panel.discard_history_for(&root);
@@ -243,7 +418,13 @@ impl SvnPanel {
                     panel.credentials.remove(&root);
                     panel.show_status(t!("Using SVN command-line credentials."), false, cx);
                 } else {
-                    panel.credentials.insert(root.clone(), credentials);
+                    panel.credentials.insert(
+                        root.clone(),
+                        RepositoryCredentials {
+                            url: target.clone(),
+                            credentials,
+                        },
+                    );
                     panel.show_status(
                         t!("SVN credentials set for this working copy. Retry the operation."),
                         false,
@@ -271,7 +452,8 @@ pub(super) struct CredentialsModal {
     required: bool,
     remember: bool,
     missing_username: bool,
-    sender: Option<oneshot::Sender<Option<Credentials>>>,
+    missing_password: bool,
+    sender: Option<oneshot::Sender<Option<EnteredCredentials>>>,
     _request_lifetime: Option<Task<()>>,
 }
 
@@ -281,7 +463,7 @@ impl CredentialsModal {
         target: String,
         username: String,
         required: bool,
-        sender: oneshot::Sender<Option<Credentials>>,
+        sender: oneshot::Sender<Option<EnteredCredentials>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -305,6 +487,7 @@ impl CredentialsModal {
             required,
             remember: false,
             missing_username: false,
+            missing_password: false,
             sender: Some(sender),
             _request_lifetime: None,
         }
@@ -316,8 +499,11 @@ impl CredentialsModal {
         cx: &mut Context<Self>,
     ) -> Self {
         self._request_lifetime = Some(cx.spawn(async move |modal, cx| {
-            request_ended.await.ok();
-            modal.update(cx, |_, cx| cx.emit(DismissEvent)).ok();
+            if request_ended.await.is_err()
+                && let Some(modal) = modal.upgrade()
+            {
+                modal.update(cx, |_, cx| cx.emit(DismissEvent));
+            }
         }));
         self
     }
@@ -329,18 +515,27 @@ impl CredentialsModal {
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let username = self.username.read(cx).text(cx).trim().to_owned();
-        let password = self.password.read(cx).text(cx);
-        if username.is_empty() && (self.required || !password.is_empty()) {
-            self.missing_username = true;
+        let password = Zeroizing::new(self.password.read(cx).text(cx));
+        self.missing_username =
+            username.is_empty() && (self.required || self.remember || !password.is_empty());
+        self.missing_password = self.remember && password.is_empty();
+        if self.missing_username {
             self.username.focus_handle(cx).focus(window, cx);
+            cx.notify();
+            return;
+        }
+        if self.missing_password {
+            self.password.focus_handle(cx).focus(window, cx);
             cx.notify();
             return;
         }
         if let Some(sender) = self.sender.take() {
             if sender
-                .send(Some(Credentials {
-                    username,
-                    password: (!password.is_empty()).then_some(password),
+                .send(Some(EnteredCredentials {
+                    credentials: Credentials {
+                        username,
+                        password: (!password.is_empty()).then(|| Arc::new(password)),
+                    },
                     remember: self.remember,
                 }))
                 .is_err()
@@ -409,6 +604,12 @@ impl Render for CredentialsModal {
                 )
             })
             .child(field(t!("Password"), self.password.clone()))
+            .when(self.missing_password && self.remember, |element| {
+                element.child(
+                    Label::new(t!("Enter a value for {field}.", field = t!("Password")))
+                        .color(Color::Error),
+                )
+            })
             .when(cfg!(target_os = "macos"), |element| {
                 element.child(
                     h_flex()
@@ -445,5 +646,33 @@ impl Render for CredentialsModal {
                         .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_remote_operations_use_session_credentials() {
+        for (method, params) in [
+            ("status", json!({"remote":false})),
+            ("read", json!({"operation":"diff","revision":null})),
+            ("read", json!({"operation":"worktree_diff"})),
+            ("read", json!({"operation":"conflict"})),
+            ("write", json!({"operation":"add"})),
+            ("write", json!({"operation":"revert"})),
+        ] {
+            assert!(!request_uses_credentials(method, &params));
+        }
+        for (method, params) in [
+            ("status", json!({"remote":true})),
+            ("read", json!({"operation":"diff","revision":"HEAD"})),
+            ("read", json!({"operation":"blame"})),
+            ("write", json!({"operation":"commit"})),
+            ("write", json!({"operation":"merge","dry_run":true})),
+        ] {
+            assert!(request_uses_credentials(method, &params));
+        }
     }
 }

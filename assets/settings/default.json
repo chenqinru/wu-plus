@@ -1941,7 +1941,7 @@
       "**/.wu/*.json",
       "**/.zed/*.json",
       "**/.vscode/**/*.json",
-      "**/{wu,Wu,wu plus,Wu Plus}/{settings,keymap,tasks,debug}.json",
+      "**/{wu,Wu,wu-plus,wu plus,Wu Plus}/{settings,keymap,tasks,debug}.json",
       "**/{Wu,Wu Plus}/config/{settings,keymap,tasks,debug}.json",
       "**/{zed,Zed}/{settings,keymap,tasks,debug}.json",
       "tsconfig*.json",

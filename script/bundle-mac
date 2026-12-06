@@ -79,7 +79,7 @@ export CARGO_BUNDLE_SKIP_BUILD=true
 if [[ "$remote_server_only" == false ]]; then
     cargo_bundle_version=$(cargo -q bundle --help 2>&1 | head -n 1 || echo "")
     if [ "$cargo_bundle_version" != "cargo-bundle v0.6.1-zed" ]; then
-        cargo install cargo-bundle --git https://github.com/zed-industries/cargo-bundle.git --branch zed-deploy
+        cargo install cargo-bundle --locked --git https://github.com/zed-industries/cargo-bundle.git --rev 2be2669972dff3ddd4daf89a2cb29d2d06cad7c7
     fi
 fi
 
@@ -110,16 +110,16 @@ if [[ "$remote_server_only" == false ]]; then
     script/generate-licenses
     echo "Compiling wu binaries"
     if [[ "$target_dir" = "release" ]]; then
-        cargo --config .cargo/bundle-config.toml rustc ${build_flag} ${zed_features} --package wu --bin wu --target $target_triple -- -C 'link-arg=-Wl,-unexported_symbol,__R*'
-        cargo --config .cargo/bundle-config.toml build ${build_flag} --package cli --target $target_triple
+        cargo --config .cargo/bundle-config.toml rustc --locked ${build_flag} ${zed_features} --package wu --bin wu --target $target_triple -- -C 'link-arg=-Wl,-unexported_symbol,__R*'
+        cargo --config .cargo/bundle-config.toml build --locked ${build_flag} --package cli --target $target_triple
     else
-        cargo --config .cargo/bundle-config.toml build ${build_flag} ${zed_features} --package wu --package cli --target $target_triple
+        cargo --config .cargo/bundle-config.toml build --locked ${build_flag} ${zed_features} --package wu --package cli --target $target_triple
     fi
 fi
 if [[ "$skip_remote_server" == false ]]; then
     # Build remote_server in separate invocation to prevent feature unification from other crates
     # from influencing dynamic libraries required by it.
-    cargo --config .cargo/bundle-config.toml build ${build_flag} ${remote_server_features} --package remote_server --target $target_triple
+    cargo --config .cargo/bundle-config.toml build --locked ${build_flag} ${remote_server_features} --package remote_server --target $target_triple
 fi
 
 if [[ "$remote_server_only" == false ]]; then
@@ -164,60 +164,65 @@ if [[ -n "${MACOS_CERTIFICATE:-}" && -n "${MACOS_CERTIFICATE_PASSWORD:-}" ]]; th
     fi
 
     echo "Setting up keychain for code signing..."
-    security create-keychain -p "$MACOS_CERTIFICATE_PASSWORD" zed.keychain || echo ""
-    security default-keychain -s zed.keychain
-    security unlock-keychain -p "$MACOS_CERTIFICATE_PASSWORD" zed.keychain
-    # Calling set-keychain-settings without `-t` disables the auto-lock timeout
-    security set-keychain-settings zed.keychain
-    echo "$MACOS_CERTIFICATE" | base64 --decode > /tmp/zed-certificate.p12
-    security import /tmp/zed-certificate.p12 -k zed.keychain -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
-    rm /tmp/zed-certificate.p12
-    security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$MACOS_CERTIFICATE_PASSWORD" zed.keychain
+    signing_dir=$(mktemp -d)
+    signing_dir=$(cd "$signing_dir" && pwd -P)
+    signing_keychain="$signing_dir/wu-plus.keychain-db"
+    keychain_created=false
 
-    function cleanup() {
-        echo "Cleaning up keychain"
-        security default-keychain -s login.keychain
-        security delete-keychain zed.keychain
+    function cleanup_signing() {
+        if [[ "$keychain_created" == true ]]; then
+            security delete-keychain "$signing_keychain" || echo "Failed to unregister the temporary signing keychain." >&2
+        fi
+        rm -rf "$signing_dir"
     }
+    trap cleanup_signing EXIT
 
-    trap cleanup EXIT
+    security create-keychain -p "$MACOS_CERTIFICATE_PASSWORD" "$signing_keychain"
+    keychain_created=true
+    security unlock-keychain -p "$MACOS_CERTIFICATE_PASSWORD" "$signing_keychain"
+    # Calling set-keychain-settings without `-t` disables the auto-lock timeout
+    security set-keychain-settings "$signing_keychain"
+    printf '%s' "$MACOS_CERTIFICATE" | base64 --decode > "$signing_dir/certificate.p12"
+    security import "$signing_dir/certificate.p12" -k "$signing_keychain" -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+    rm "$signing_dir/certificate.p12"
+    security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$MACOS_CERTIFICATE_PASSWORD" "$signing_keychain"
+
+    # --keychain selects the identity. codesign still builds the certificate chain
+    # from the user's search list, including any intermediate imported above.
+    keychain_list=$(security list-keychains -d user)
+    signing_search_list=("$signing_keychain")
+    keychain_registered=false
+    while read -r listed_keychain; do
+        [[ -n "$listed_keychain" ]] || continue
+        listed_keychain=${listed_keychain#\"}
+        listed_keychain=${listed_keychain%\"}
+        if [[ "$listed_keychain" == "$signing_keychain" ]]; then
+            keychain_registered=true
+            break
+        fi
+        signing_search_list+=("$listed_keychain")
+    done <<< "$keychain_list"
+    if [[ "$keychain_registered" == false ]]; then
+        security list-keychains -d user -s "${signing_search_list[@]}"
+    fi
 fi
 
 GIT_VERSION="v2.43.3"
 GIT_VERSION_SHA="fa29823"
 
-function download_and_unpack() {
-    local url=$1
-    local path_to_unpack=$2
-    local target_path=$3
-
-    temp_dir=$(mktemp -d)
-
-    if ! command -v curl &> /dev/null; then
-        echo "curl is not installed. Please install curl to continue."
-        exit 1
-    fi
-
-    curl --silent --fail --location "$url" | tar -xvz -C "$temp_dir" -f - $path_to_unpack
-
-    mv "$temp_dir/$path_to_unpack" "$target_path"
-
-    rm -rf "$temp_dir"
-}
-
-function download_git() {
+function download_git() (
     local architecture=$1
     local target_binary=$2
-
-    tmp_dir=$(mktemp -d)
-    pushd "$tmp_dir"
+    local git_arch checksum temp_dir archive
 
     case "$architecture" in
         aarch64-apple-darwin)
-            download_and_unpack "https://github.com/desktop/dugite-native/releases/download/${GIT_VERSION}/dugite-native-${GIT_VERSION}-${GIT_VERSION_SHA}-macOS-arm64.tar.gz" bin/git ./git
+            git_arch=arm64
+            checksum=f014b290f36d121bbc47b29b556044c4f6a2f6494cf78ed2eacfa501b77363b6
             ;;
         x86_64-apple-darwin)
-            download_and_unpack "https://github.com/desktop/dugite-native/releases/download/${GIT_VERSION}/dugite-native-${GIT_VERSION}-${GIT_VERSION_SHA}-macOS-x64.tar.gz" bin/git ./git
+            git_arch=x64
+            checksum=02fb29a47a07e9a7f841888661f32ebc80a56930864dd19b674d80ffc429c96d
             ;;
         *)
             echo "Unsupported architecture: $architecture"
@@ -225,11 +230,16 @@ function download_git() {
             ;;
     esac
 
-    popd
-
-    mv "${tmp_dir}/git" "${target_binary}"
-    rm -rf "$tmp_dir"
-}
+    temp_dir=$(mktemp -d)
+    trap 'rm -rf "$temp_dir"' EXIT
+    archive="dugite-native-${GIT_VERSION}-${GIT_VERSION_SHA}-macOS-$git_arch.tar.gz"
+    curl --silent --show-error --fail --location \
+        "https://github.com/desktop/dugite-native/releases/download/${GIT_VERSION}/$archive" \
+        --output "$temp_dir/$archive"
+    printf '%s  %s\n' "$checksum" "$temp_dir/$archive" | shasum -a 256 -c
+    tar -xzf "$temp_dir/$archive" -C "$temp_dir" bin/git
+    mv "$temp_dir/bin/git" "$target_binary"
+)
 
 function sign_app_binaries() {
     rm -rf "${app_path}/Contents/Frameworks"
@@ -246,19 +256,19 @@ function sign_app_binaries() {
     if [[ $can_code_sign = true ]]; then
         echo "Code signing binaries"
         # sequence of codesign commands modeled after this example: https://developer.apple.com/forums/thread/701514
-        /usr/bin/codesign --deep --force --timestamp --options runtime --sign "$IDENTITY" "${app_path}/Contents/MacOS/cli" -v
-        /usr/bin/codesign --deep --force --timestamp --options runtime --sign "$IDENTITY" "${app_path}/Contents/MacOS/git" -v
-        /usr/bin/codesign --force --timestamp --options runtime --sign "$IDENTITY" "${app_path}/Contents/MacOS/wu-plus-subversion-provider" -v
-        /usr/bin/codesign --deep --force --timestamp --options runtime --entitlements crates/wu/resources/zed.entitlements --sign "$IDENTITY" "${app_path}/Contents/MacOS/wu" -v
-        /usr/bin/codesign --force --timestamp --options runtime --entitlements crates/wu/resources/zed.entitlements --sign "$IDENTITY" "${app_path}" -v
+        /usr/bin/codesign --deep --force --timestamp --options runtime --keychain "$signing_keychain" --sign "$IDENTITY" "${app_path}/Contents/MacOS/cli" -v
+        /usr/bin/codesign --deep --force --timestamp --options runtime --keychain "$signing_keychain" --sign "$IDENTITY" "${app_path}/Contents/MacOS/git" -v
+        /usr/bin/codesign --force --timestamp --options runtime --keychain "$signing_keychain" --sign "$IDENTITY" "${app_path}/Contents/MacOS/wu-plus-subversion-provider" -v
+        /usr/bin/codesign --deep --force --timestamp --options runtime --entitlements crates/wu/resources/zed.entitlements --keychain "$signing_keychain" --sign "$IDENTITY" "${app_path}/Contents/MacOS/wu" -v
+        /usr/bin/codesign --force --timestamp --options runtime --entitlements crates/wu/resources/zed.entitlements --keychain "$signing_keychain" --sign "$IDENTITY" "${app_path}" -v
     elif [[ $self_signed = true ]]; then
         echo "Code signing binaries with a self-signed certificate"
         # Apple's timestamp server and notarization only accept Apple-issued certificates.
-        /usr/bin/codesign --force --timestamp=none --sign "$IDENTITY" "${app_path}/Contents/MacOS/cli" -v
-        /usr/bin/codesign --force --timestamp=none --sign "$IDENTITY" "${app_path}/Contents/MacOS/git" -v
-        /usr/bin/codesign --force --timestamp=none --sign "$IDENTITY" "${app_path}/Contents/MacOS/wu-plus-subversion-provider" -v
-        /usr/bin/codesign --force --timestamp=none --entitlements crates/wu/resources/zed.entitlements --sign "$IDENTITY" "${app_path}/Contents/MacOS/wu" -v
-        /usr/bin/codesign --force --timestamp=none --entitlements crates/wu/resources/zed.entitlements --sign "$IDENTITY" "${app_path}" -v
+        /usr/bin/codesign --force --timestamp=none --keychain "$signing_keychain" --sign "$IDENTITY" "${app_path}/Contents/MacOS/cli" -v
+        /usr/bin/codesign --force --timestamp=none --keychain "$signing_keychain" --sign "$IDENTITY" "${app_path}/Contents/MacOS/git" -v
+        /usr/bin/codesign --force --timestamp=none --keychain "$signing_keychain" --sign "$IDENTITY" "${app_path}/Contents/MacOS/wu-plus-subversion-provider" -v
+        /usr/bin/codesign --force --timestamp=none --entitlements crates/wu/resources/zed.entitlements --keychain "$signing_keychain" --sign "$IDENTITY" "${app_path}/Contents/MacOS/wu" -v
+        /usr/bin/codesign --force --timestamp=none --entitlements crates/wu/resources/zed.entitlements --keychain "$signing_keychain" --sign "$IDENTITY" "${app_path}" -v
         /usr/bin/codesign --verify --deep --strict --verbose=2 "${app_path}"
         echo "Designated requirement:"
         /usr/bin/codesign --display --requirements - "${app_path}"
@@ -308,7 +318,6 @@ function sign_app_binaries() {
         rm -rf ${dmg_source_directory}
         mkdir -p ${dmg_source_directory}
         mv "${app_path}" "${dmg_source_directory}"
-        notarization_key_file=$(mktemp)
 
         echo "Adding symlink to /Applications to ${dmg_source_directory}"
         ln -s /Applications ${dmg_source_directory}
@@ -323,8 +332,9 @@ function sign_app_binaries() {
 
         if [[ $can_code_sign = true ]]; then
             echo "Notarizing DMG with Apple"
-            /usr/bin/codesign --deep --force --timestamp --options runtime --sign "$IDENTITY" "$(pwd)/${dmg_file_path}" -v
-            echo "$APPLE_NOTARIZATION_KEY" > "$notarization_key_file"
+            /usr/bin/codesign --deep --force --timestamp --options runtime --keychain "$signing_keychain" --sign "$IDENTITY" "$(pwd)/${dmg_file_path}" -v
+            notarization_key_file="$signing_dir/notarization-key.p8"
+            printf '%s' "$APPLE_NOTARIZATION_KEY" > "$notarization_key_file"
             "${xcode_bin_dir_path}/notarytool" submit --wait --key "$notarization_key_file" --key-id "$APPLE_NOTARIZATION_KEY_ID" --issuer "$APPLE_NOTARIZATION_ISSUER_ID" --team-id "$APPLE_NOTARIZATION_TEAM" "${dmg_file_path}"
             rm "$notarization_key_file"
             "${xcode_bin_dir_path}/stapler" staple "${dmg_file_path}"
@@ -341,10 +351,10 @@ function sign_binary() {
 
     if [[ $can_code_sign = true ]]; then
         echo "Code signing executable $binary_path"
-        /usr/bin/codesign --deep --force --timestamp --options runtime --entitlements crates/wu/resources/zed.entitlements --sign "$IDENTITY" "${binary_path}" -v
+        /usr/bin/codesign --deep --force --timestamp --options runtime --entitlements crates/wu/resources/zed.entitlements --keychain "$signing_keychain" --sign "$IDENTITY" "${binary_path}" -v
     elif [[ $self_signed = true ]]; then
         echo "Code signing executable $binary_path with a self-signed certificate"
-        /usr/bin/codesign --force --timestamp=none --sign "$IDENTITY" "${binary_path}" -v
+        /usr/bin/codesign --force --timestamp=none --keychain "$signing_keychain" --sign "$IDENTITY" "${binary_path}" -v
     fi
 }
 

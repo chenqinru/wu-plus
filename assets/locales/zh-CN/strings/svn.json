@@ -150,5 +150,15 @@
   "{operation} completed with conflicts": "{operation}已完成，有冲突",
   "{operation} failed": "{operation}失败",
   "{operation} outcome is unknown": "{operation}结果不确定",
-  "{status} (with a warning)": "{status}，有警告"
+  "{status} (with a warning)": "{status}，有警告",
+  "The SVN provider connection was closed.": "SVN 后台连接已关闭。",
+  "The SVN provider did not respond in time.": "等待 SVN 后台响应超时。",
+  "The SVN provider failed.": "SVN 后台运行失败。",
+  "Invalid SVN provider reply.": "SVN 后台返回了无效响应。",
+  "The SVN provider executable points outside the installed extension.": "SVN 后台可执行文件指向扩展安装目录以外。",
+  "The SVN working copy URL is unavailable.": "无法获取 SVN 工作副本 URL。",
+  "Could not save SVN password to Keychain": "无法将 SVN 密码保存到钥匙串",
+  "The SVN working copy is unavailable.": "SVN 工作副本已不可用。",
+  "Invalid SVN commit diff from the provider.": "SVN 后台返回了无效的提交差异。",
+  "Updating Conflict Markers…": "正在更新冲突标记…"
 }

@@ -8,6 +8,19 @@ use ::git::{
 use buffer_diff::{BufferDiff, DiffHunkStatus, DiffHunkStatusKind};
 use project::git_store::Repository;
 
+pub struct ExternalBlameProvider {
+    pub load: Rc<dyn Fn(bool, &mut Window, &mut App)>,
+    pub settings: fn(&App) -> ExternalBlameSettings,
+    pub action_label: fn() -> SharedString,
+}
+
+#[derive(Clone, Copy)]
+pub struct ExternalBlameSettings {
+    pub show_change_markers: bool,
+    pub inline_blame: bool,
+    pub blame_gutter: bool,
+}
+
 #[derive(Clone)]
 struct ResolvedDiffHunk {
     buffer_range: Range<text::Anchor>,
@@ -290,7 +303,7 @@ impl Editor {
     }
 
     pub fn active_git_blame_entry(&self, cx: &mut App) -> Option<BlameEntry> {
-        if self.external_blame_loader.is_some()
+        if self.external_blame_provider.is_some()
             || !self.show_git_blame_inline
             || self.newest_selection_head_on_empty_line(cx)
             || !self.has_blame_entries(cx)
@@ -1172,7 +1185,7 @@ impl Editor {
     }
 
     fn inline_blame_delay(&self, cx: &App) -> Option<Duration> {
-        if self.external_blame_loader.is_some() {
+        if self.external_blame_provider.is_some() {
             None
         } else {
             ProjectSettings::get_global(cx).git.inline_blame_delay()
@@ -1180,14 +1193,14 @@ impl Editor {
     }
 
     pub(super) fn inline_blame_in_editor(&self, cx: &App) -> bool {
-        self.external_blame_loader.is_some()
+        self.external_blame_provider.is_some()
             || ProjectSettings::get_global(cx).git.inline_blame.location
                 == project::project_settings::InlineBlameLocation::Inline
     }
 
     pub(super) fn show_version_control_gutter(&self, cx: &App) -> bool {
-        self.svn_settings
-            .map(|svn| svn.show_change_markers)
+        self.external_blame_settings
+            .map(|settings| settings.show_change_markers)
             .or(self.show_git_diff_gutter)
             .unwrap_or_else(|| {
                 matches!(
@@ -1198,15 +1211,23 @@ impl Editor {
     }
 
     pub(super) fn show_version_control_scrollbar_marks(&self, cx: &App) -> bool {
-        self.svn_settings
-            .map(|svn| svn.show_change_markers)
+        self.external_blame_settings
+            .map(|settings| settings.show_change_markers)
             .unwrap_or_else(|| EditorSettings::get_global(cx).scrollbar.git_diff)
     }
 
-    pub(super) fn apply_svn_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let settings = ProjectSettings::get_global(cx).svn;
-        let previous = self.svn_settings.replace(settings);
-        if previous.is_none_or(|previous| previous.show_change_markers != settings.show_change_markers)
+    pub(super) fn apply_external_blame_settings(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(provider) = &self.external_blame_provider else {
+            return;
+        };
+        let settings = (provider.settings)(cx);
+        let previous = self.external_blame_settings.replace(settings);
+        if previous
+            .is_none_or(|previous| previous.show_change_markers != settings.show_change_markers)
         {
             self.scrollbar_marker_state.pending_refresh = None;
             self.scrollbar_marker_state.dirty = true;
@@ -1359,12 +1380,12 @@ impl Editor {
     }
 
     pub fn has_external_blame_provider(&self) -> bool {
-        self.external_blame_loader.is_some()
+        self.external_blame_provider.is_some()
     }
 
-    pub fn set_external_blame_loader(
+    pub fn set_external_blame_provider(
         &mut self,
-        loader: Option<std::rc::Rc<dyn Fn(bool, &mut Window, &mut App)>>,
+        provider: Option<ExternalBlameProvider>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1372,16 +1393,17 @@ impl Editor {
         self.blame_subscription = None;
         self.show_git_blame_inline_delay_task.take();
         self.hide_blame_popover(true, cx);
-        self.external_blame_loader = loader;
-        if self.external_blame_loader.is_some() {
-            self.apply_svn_settings(window, cx);
+        self.external_blame_provider = provider;
+        if self.external_blame_provider.is_some() {
+            self.apply_external_blame_settings(window, cx);
         } else {
-            self.svn_settings = None;
+            self.external_blame_settings = None;
             self.scrollbar_marker_state.pending_refresh = None;
             self.scrollbar_marker_state.dirty = true;
             self.show_git_blame_gutter = false;
             self.show_git_blame_inline = false;
-            self.git_blame_inline_enabled = ProjectSettings::get_global(cx).git.inline_blame.enabled;
+            self.git_blame_inline_enabled =
+                ProjectSettings::get_global(cx).git.inline_blame.enabled;
             if self.git_blame_inline_enabled {
                 self.start_git_blame_inline(false, window, cx);
             }
@@ -1395,8 +1417,9 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.external_blame_loader.is_some() {
-            self.blame_subscription = Some(cx.observe_in(&blame, window, |_, _, _, cx| cx.notify()));
+        if self.external_blame_provider.is_some() {
+            self.blame_subscription =
+                Some(cx.observe_in(&blame, window, |_, _, _, cx| cx.notify()));
             self.blame = Some(blame);
             cx.notify();
         }
@@ -1415,7 +1438,11 @@ impl Editor {
         {
             return;
         }
-        if let Some(loader) = self.external_blame_loader.clone() {
+        if let Some(loader) = self
+            .external_blame_provider
+            .as_ref()
+            .map(|provider| provider.load.clone())
+        {
             loader(user_triggered, window, cx);
             return;
         }

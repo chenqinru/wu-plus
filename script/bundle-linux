@@ -96,8 +96,8 @@ icf_args=()
 if [[ "$(uname -m)" != "aarch64" ]]; then
     icf_args=(-C llvm-args=-addrsig -C link-arg=-Wl,--icf=safe)
 fi
-cargo --config .cargo/bundle-config.toml rustc --release --target "${target_triple}" --package wu --bin wu -- -C linker="$CC" -C link-arg=-fuse-ld=lld ${icf_args[@]+"${icf_args[@]}"}
-cargo --config .cargo/bundle-config.toml build --release --target "${target_triple}" --package cli
+cargo --config .cargo/bundle-config.toml rustc --locked --release --target "${target_triple}" --package wu --bin wu -- -C linker="$CC" -C link-arg=-fuse-ld=lld ${icf_args[@]+"${icf_args[@]}"}
+cargo --config .cargo/bundle-config.toml build --locked --release --target "${target_triple}" --package cli
 cargo build --locked --release --manifest-path plugin/Cargo.toml --target "$target_triple" --target-dir "$target_dir"
 
 if [[ "$app_only" == false ]]; then
@@ -107,7 +107,7 @@ if [[ "$app_only" == false ]]; then
         export "$musl_cc_var"=musl-gcc
     fi
     # Build remote_server separately to avoid changing its dynamic dependencies through feature unification.
-    cargo --config .cargo/bundle-config.toml build --release --target "${remote_server_triple}" --package remote_server
+    cargo --config .cargo/bundle-config.toml build --locked --release --target "${remote_server_triple}" --package remote_server
 fi
 
 # We use llvm-objcopy because GNU objcopy on older distros (e.g. Ubuntu 20.04)

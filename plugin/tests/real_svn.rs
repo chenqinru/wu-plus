@@ -1,3 +1,8 @@
+#![allow(
+    clippy::disallowed_methods,
+    reason = "Integration tests run real CLI processes on test threads and exercise stdin/stdout"
+)]
+
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -71,6 +76,26 @@ fn entries(root: &Path) -> Vec<Value> {
         .as_array()
         .unwrap()
         .clone()
+}
+
+#[test]
+fn write_metadata_rejects_oversized_values_and_control_characters() {
+    let fixture = Repos::new();
+    for params in [
+        json!({"operation":"set_property","path":"text.txt","name":"qa\u{1b}","value":"valid"}),
+        json!({"operation":"set_property","path":"text.txt","name":"qa","value":"invalid\0value"}),
+        json!({"operation":"set_property","path":"text.txt","name":"qa","value":"x".repeat(4 * 1024 * 1024 + 1)}),
+        json!({"operation":"lock","paths":["text.txt"],"message":"bad\u{1b}comment"}),
+        json!({"operation":"lock","paths":["text.txt"],"message":"x".repeat(32 * 1024 + 1)}),
+        json!({"operation":"changelist","paths":["text.txt"],"name":"name\n"}),
+        json!({"operation":"changelist","paths":["text.txt"],"name":"x".repeat(1025)}),
+    ] {
+        let mut params = params;
+        params["root"] = json!(&fixture.a);
+        let error = handle("write", params, &Cancellation::default()).unwrap_err();
+        assert_eq!(error.kind, "invalid_params", "{}", error.message);
+    }
+    assert!(entries(&fixture.a).is_empty());
 }
 
 struct Repos {
@@ -328,7 +353,9 @@ fn discovery_and_precise_commits_cover_nested_copies_and_special_names() {
 #[test]
 fn reads_and_repository_operations_are_real() {
     let fixture = Repos::new();
-    let root = &fixture.a;
+    let working_copy = fixture.tmp.path().join("first@working-copy");
+    fs::rename(&fixture.a, &working_copy).unwrap();
+    let root = &working_copy;
     let log = root_request(
         "read",
         root,
@@ -432,7 +459,7 @@ fn reads_and_repository_operations_are_real() {
     assert!(!svn(root, &["info", "text.txt"]).contains("Lock Token"));
 
     let trunk = format!("{}/trunk", fixture.url);
-    let branch = format!("{}/branches/feature", fixture.url);
+    let branch = format!("{}/branches/feature@work", fixture.url);
     root_request(
         "write",
         root,
@@ -443,7 +470,7 @@ fn reads_and_repository_operations_are_real() {
         root,
         json!({"operation":"branches","url":format!("{}/branches",fixture.url)}),
     );
-    assert!(branches["text"].as_str().unwrap().contains("feature/"));
+    assert!(branches["text"].as_str().unwrap().contains("feature@work/"));
     let tag = format!("{}/tags/v1%20release", fixture.url);
     root_request(
         "write",
@@ -455,14 +482,18 @@ fn reads_and_repository_operations_are_real() {
         targets["targets"],
         json!([
             {"path":"trunk","url":trunk},
-            {"path":"branches/feature","url":branch},
+            {"path":"branches/feature@work","url":format!("{}/branches/feature%40work", fixture.url)},
             {"path":"tags/v1 release","url":tag}
         ])
     );
-    root_request(
+    let switched = root_request(
         "write",
         root,
         json!({"operation":"switch","url":targets["targets"][1]["url"]}),
+    );
+    assert_eq!(
+        switched["working_copy_url"],
+        svn(root, &["info", "--show-item", "url"]).trim()
     );
     assert_eq!(
         svn(&fixture.b, &["info", "--show-item", "url"]).trim(),
@@ -495,13 +526,126 @@ fn reads_and_repository_operations_are_real() {
 }
 
 #[test]
+fn directory_moves_copies_and_deletions_commit_without_unselected_edits() {
+    let fixture = Repos::new();
+    let root = &fixture.a;
+    fs::create_dir_all(root.join("directory/nested")).unwrap();
+    fs::write(root.join("directory/nested/text.txt"), "original\n").unwrap();
+    svn(root, &["add", "directory"]);
+    svn(root, &["commit", "-m", "directory seed"]);
+    svn(root, &["copy", "directory", "copied"]);
+    fs::write(root.join("copied/nested/text.txt"), "not selected\n").unwrap();
+    root_request(
+        "write",
+        root,
+        json!({"operation":"commit","paths":["copied"],"message":"copy directory"}),
+    );
+    assert_eq!(
+        svn(root, &["cat", "-r", "BASE", "copied/nested/text.txt"]),
+        "original\n"
+    );
+
+    root_request(
+        "write",
+        root,
+        json!({"operation":"move","path":"directory","destination":"renamed"}),
+    );
+    assert!(entries(root).iter().any(|entry| {
+        entry["path"] == "directory" && entry["item"] == "deleted" && entry["is_dir"] == true
+    }));
+    root_request(
+        "write",
+        root,
+        json!({"operation":"commit","paths":["directory","renamed"],"message":"move directory"}),
+    );
+    root_request(
+        "write",
+        root,
+        json!({"operation":"delete","paths":["renamed"]}),
+    );
+    let deleted = root_request("read", root, json!({"operation":"diff","path":"renamed"}));
+    assert_eq!(deleted["reason"], "directory");
+    root_request(
+        "write",
+        root,
+        json!({"operation":"commit","paths":["renamed"],"message":"remove directory"}),
+    );
+    let changes = entries(root);
+    assert_eq!(changes.len(), 1, "{changes:?}");
+    assert_eq!(changes[0]["path"], "copied/nested/text.txt");
+}
+
+#[cfg(unix)]
+#[test]
+fn case_only_move_preserves_svn_history() {
+    let fixture = Repos::new();
+    let root = &fixture.a;
+    root_request(
+        "write",
+        root,
+        json!({"operation":"move","path":"text.txt","destination":"Text.TXT"}),
+    );
+    assert!(
+        entries(root)
+            .iter()
+            .any(|entry| { entry["path"] == "Text.TXT" && entry["moved_from"] == "text.txt" })
+    );
+    root_request(
+        "write",
+        root,
+        json!({"operation":"commit","paths":["text.txt","Text.TXT"],"message":"change file name case"}),
+    );
+    let log = svn(
+        root,
+        &["log", "-v", "-r", "3", &format!("{}/trunk", fixture.url)],
+    );
+    assert!(
+        log.contains("A /trunk/Text.TXT (from /trunk/text.txt:2)"),
+        "{log}"
+    );
+    assert!(log.contains("D /trunk/text.txt"), "{log}");
+}
+
+#[test]
 fn update_and_resolve_text_property_and_tree_conflicts() {
     let fixture = Repos::new();
     let (a, b) = (&fixture.a, &fixture.b);
+    svn(a, &["propset", "qa-delete", "base", "unchanged.txt"]);
+    svn(
+        a,
+        &[
+            "propset",
+            "qa-separator",
+            "base\n=======\nbase tail\n",
+            "unchanged.txt",
+        ],
+    );
+    svn(a, &["commit", "-m", "seed properties"]);
+    svn(b, &["update"]);
     fs::write(a.join("text.txt"), "theirs\nline two\n").unwrap();
     fs::write(b.join("text.txt"), "mine\nline two\n").unwrap();
     svn(a, &["propset", "qa", "theirs", "unchanged.txt"]);
     svn(b, &["propset", "qa", "mine", "unchanged.txt"]);
+    svn(a, &["propdel", "qa-delete", "unchanged.txt"]);
+    svn(b, &["propset", "qa-delete", "mine", "unchanged.txt"]);
+    svn(
+        a,
+        &[
+            "propset",
+            "qa-separator",
+            "theirs\n=======\ntheirs tail\n",
+            "unchanged.txt",
+        ],
+    );
+    svn(
+        b,
+        &[
+            "propset",
+            "qa-separator",
+            "mine\n=======\nmine tail\n",
+            "unchanged.txt",
+        ],
+    );
     fs::write(a.join("new.txt"), "theirs addition").unwrap();
     fs::write(b.join("new.txt"), "mine addition").unwrap();
     svn(a, &["add", "new.txt"]);
@@ -562,9 +706,38 @@ fn update_and_resolve_text_property_and_tree_conflicts() {
         b,
         json!({"operation":"conflict","path":"unchanged.txt"}),
     );
-    assert_eq!(properties["views"]["property_base"], "qa = \n");
-    assert_eq!(properties["views"]["property_mine"], "qa = mine\n");
-    assert_eq!(properties["views"]["property_incoming"], "qa = theirs\n");
+    for (view, expected) in [
+        (
+            "property_base",
+            [
+                "qa = \n",
+                "qa-delete = base\n",
+                "base\n=======\nbase tail\n",
+            ],
+        ),
+        (
+            "property_mine",
+            [
+                "qa = mine\n",
+                "qa-delete = mine\n",
+                "mine\n=======\nmine tail\n",
+            ],
+        ),
+        (
+            "property_incoming",
+            [
+                "qa = theirs\n",
+                "qa-delete = \n",
+                "theirs\n=======\ntheirs tail\n",
+            ],
+        ),
+    ] {
+        let value = properties["views"][view].as_str().unwrap();
+        assert!(
+            expected.iter().all(|expected| value.contains(expected)),
+            "{view}: {value}"
+        );
+    }
     let tree = root_request("read", b, json!({"operation":"conflict","path":"new.txt"}));
     assert_eq!(tree["tree"]["action"], "add");
     assert_eq!(tree["tree"]["reason"], "add");
@@ -583,6 +756,24 @@ fn update_and_resolve_text_property_and_tree_conflicts() {
     )
     .unwrap_err();
     assert!(unresolved.message.contains("conflict markers"));
+    let mut large_conflict = "line that is not a conflict marker\n".repeat(150_000);
+    large_conflict.push_str("<<<<<<< .mine\n");
+    fs::write(b.join("text.txt"), large_conflict).unwrap();
+    let unresolved_large = handle(
+        "write",
+        json!({"root":b,"operation":"resolve","path":"text.txt","accept":"working"}),
+        &Cancellation::default(),
+    )
+    .unwrap_err();
+    assert!(unresolved_large.message.contains("conflict markers"));
+
+    let missing_kind = handle(
+        "write",
+        json!({"root":b,"operation":"resolve","path":"new.txt","accept":"theirs-full"}),
+        &Cancellation::default(),
+    )
+    .unwrap_err();
+    assert!(missing_kind.message.contains("Review all changes"));
     let stale = handle(
         "write",
         json!({
@@ -635,6 +826,8 @@ fn provider_handshake_and_cancellation_use_stdio() {
     let executable = std::env::var_os("WU_PLUS_VERIFY_PROVIDER")
         .unwrap_or_else(|| env!("CARGO_BIN_EXE_wu-plus-subversion-provider").into());
     let mut child = Command::new(executable)
+        .env("LANGUAGE", "zh_CN")
+        .env("LC_ALL", "zh_CN.UTF-8")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -652,6 +845,24 @@ fn provider_handshake_and_cancellation_use_stdio() {
     assert_eq!(
         serde_json::from_str::<Value>(&reply).unwrap()["result"]["protocol_version"],
         wu_plus_subversion_provider::PROTOCOL_VERSION
+    );
+    let fixture = Repos::new();
+    fs::write(fixture.a.join("text.txt"), "changed\nline two\n").unwrap();
+    writeln!(
+        input,
+        "{}",
+        json!({
+            "jsonrpc":"2.0","id":3,"method":"status",
+            "params":{"root":fixture.a,"diff_stats":true}
+        })
+    )
+    .unwrap();
+    reply.clear();
+    output.read_line(&mut reply).unwrap();
+    let status = serde_json::from_str::<Value>(&reply).unwrap();
+    assert_eq!(
+        status["result"]["entries"][0]["diff_stat"],
+        json!({"added":1,"deleted":1})
     );
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -861,7 +1072,11 @@ fn svnserve_authentication_failure_and_password_stdin() {
     let url = format!("svn://127.0.0.1:{port}/trunk");
     let destination = fixture.tmp.path().join("authenticated");
     let wrong = handle("write", json!({"operation":"checkout","url":url,"destination":destination,"auth":{"username":"fixture-user","password":"wrong-password"}}), &Cancellation::default()).unwrap_err();
-    assert_eq!(wrong.kind, "authentication_before_write", "{}", wrong.message);
+    assert_eq!(
+        wrong.kind, "authentication_before_write",
+        "{}",
+        wrong.message
+    );
     assert!(!wrong.message.contains("wrong-password"));
     assert!(!destination.exists());
     request(
@@ -873,7 +1088,10 @@ fn svnserve_authentication_failure_and_password_stdin() {
         "original\nline two\n"
     );
 
-    let revision = svn(fixture.tmp.path(), &["info", "--show-item", "revision", &fixture.url]);
+    let revision = svn(
+        fixture.tmp.path(),
+        &["info", "--show-item", "revision", &fixture.url],
+    );
     fs::write(destination.join("text.txt"), "authenticated edit\n").unwrap();
     let commit = |password, expected_url: &str| {
         handle(
@@ -887,13 +1105,35 @@ fn svnserve_authentication_failure_and_password_stdin() {
         )
     };
     let denied = commit("wrong-password", &url).unwrap_err();
-    assert_eq!(denied.kind, "authentication_before_write", "{}", denied.message);
-    assert_eq!(svn(fixture.tmp.path(), &["info", "--show-item", "revision", &fixture.url]), revision);
+    assert_eq!(
+        denied.kind, "authentication_before_write",
+        "{}",
+        denied.message
+    );
+    assert_eq!(
+        svn(
+            fixture.tmp.path(),
+            &["info", "--show-item", "revision", &fixture.url]
+        ),
+        revision
+    );
     let moved = commit("fixture-password", &format!("{url}/elsewhere")).unwrap_err();
     assert_eq!(moved.kind, "invalid_params", "{}", moved.message);
-    assert_eq!(svn(fixture.tmp.path(), &["info", "--show-item", "revision", &fixture.url]), revision);
+    assert_eq!(
+        svn(
+            fixture.tmp.path(),
+            &["info", "--show-item", "revision", &fixture.url]
+        ),
+        revision
+    );
     commit("fixture-password", &url).unwrap();
-    assert_eq!(svn(fixture.tmp.path(), &["cat", &format!("{}/trunk/text.txt", fixture.url)]), "authenticated edit\n");
+    assert_eq!(
+        svn(
+            fixture.tmp.path(),
+            &["cat", &format!("{}/trunk/text.txt", fixture.url)]
+        ),
+        "authenticated edit\n"
+    );
 
     let review = |revision, password, include_files, focus_path: Option<&str>| {
         handle(
@@ -932,7 +1172,11 @@ fn cancellation_after_a_commit_started_has_an_uncertain_outcome() {
     let server = fixture.tmp.path().join("repository");
     let hook = server.join("hooks/post-commit");
     let marker = server.join("conf/commit-started");
-    fs::write(&hook, "#!/bin/sh\n: > \"$1/conf/commit-started\"\nexec sleep 30\n").unwrap();
+    fs::write(
+        &hook,
+        "#!/bin/sh\n: > \"$1/conf/commit-started\"\nexec sleep 30\n",
+    )
+    .unwrap();
     fs::set_permissions(&hook, fs::Permissions::from_mode(0o700)).unwrap();
     fs::write(fixture.a.join("text.txt"), "committed before disconnect\n").unwrap();
 
@@ -955,7 +1199,10 @@ fn cancellation_after_a_commit_started_has_an_uncertain_outcome() {
     });
     assert_eq!(error.kind, "uncertain", "{}", error.message);
     assert_eq!(
-        svn(fixture.tmp.path(), &["cat", &format!("{}/trunk/text.txt", fixture.url)]),
+        svn(
+            fixture.tmp.path(),
+            &["cat", &format!("{}/trunk/text.txt", fixture.url)]
+        ),
         "committed before disconnect\n"
     );
 }
@@ -991,6 +1238,16 @@ fn directory_externals_are_listed_as_separate_working_copies() {
             .iter()
             .any(|entry| entry["path"] == "external-copy/text.txt")
     );
+    let unchanged = handle(
+        "write",
+        json!({
+            "root":fixture.a,"operation":"set_property","path":"external-file.txt",
+            "name":"qa","value":"file external",
+        }),
+        &Cancellation::default(),
+    )
+    .unwrap_err();
+    assert_eq!(unchanged.kind, "invalid_params");
     fs::write(
         fixture.a.join("external-file.txt"),
         "local file external change\n",
@@ -1024,7 +1281,10 @@ fn native_diff_snapshots_and_history_file_changes() {
     );
     assert!(seed["text"].as_str().unwrap().contains("revision 3"));
     let working = initial
-        .replace("line 2\n", "new first chunk\n")
+        .replace(
+            "line 2\n",
+            "Cannot display: file marked as a binary type.\n",
+        )
         .replace("line 38\n", "new second chunk\n");
     fs::write(root.join("text.txt"), &working).unwrap();
     let baseline = root_request(
@@ -1326,6 +1586,25 @@ fn native_diff_snapshots_and_history_file_changes() {
     );
     assert_eq!(binary["reason"], "binary");
     assert!(binary["file"].is_null());
+}
+
+#[test]
+fn revision_diff_reads_content_and_properties_when_a_file_is_added() {
+    let fixture = Repos::new();
+    let root = &fixture.a;
+    fs::write(root.join("new.txt"), "new content\n").unwrap();
+    svn(root, &["add", "new.txt"]);
+    svn(root, &["propset", "qa", "new value", "new.txt"]);
+    svn(root, &["commit", "-m", "file with property"]);
+    let revision = root_request(
+        "read",
+        root,
+        json!({"operation":"diff","path":"new.txt","revision":"3"}),
+    );
+    assert_eq!(revision["file"]["base"], "");
+    assert_eq!(revision["file"]["head"], "new content\n");
+    assert_eq!(revision["details"]["base"], "");
+    assert_eq!(revision["details"]["head"], "qa = new value\n");
 }
 
 #[test]

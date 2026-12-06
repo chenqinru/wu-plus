@@ -4,7 +4,7 @@ use std::{
     ffi::OsString,
     io::{Read, Write},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     sync::{
         Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
@@ -90,6 +90,7 @@ fn select_client(
             None,
             Duration::from_secs(5),
             cancellation,
+            ExitPolicy::Success,
         );
         match result {
             Ok(output) => {
@@ -181,9 +182,101 @@ impl Client {
             windows::validate_arguments(args)?;
         }
         let mut command = Command::new(&self.path);
-        command.args(args).env("LC_ALL", "C.UTF-8");
+        command.args(args).env_remove("LANGUAGE");
+        #[cfg(unix)]
+        command
+            .env_remove("LC_ALL")
+            .env("LANG", "C")
+            .env("LC_MESSAGES", "C")
+            .env("LC_CTYPE", svn_ctype());
+        #[cfg(windows)]
+        command.env("LC_ALL", "C.UTF-8");
         Ok(command)
     }
+}
+
+#[cfg(unix)]
+fn svn_ctype() -> &'static str {
+    static CTYPE: OnceLock<String> = OnceLock::new();
+    CTYPE.get_or_init(|| {
+        let inherited = ["LC_ALL", "LC_CTYPE", "LANG"]
+            .into_iter()
+            .filter_map(|variable| std::env::var(variable).ok())
+            .filter(|locale| has_utf8_charmap(locale))
+            .collect::<Vec<_>>();
+        let locale = ["/usr/bin/locale", "/bin/locale"]
+            .into_iter()
+            .find(|program| Path::new(program).is_file());
+        select_ctype(locale, &inherited)
+    })
+}
+
+#[cfg(unix)]
+fn has_utf8_charmap(locale: &str) -> bool {
+    let locale = locale.split_once('@').map_or(locale, |(locale, _)| locale);
+    let encoding = locale
+        .rsplit_once('.')
+        .map_or(locale, |(_, encoding)| encoding);
+    encoding.eq_ignore_ascii_case("UTF-8") || encoding.eq_ignore_ascii_case("UTF8")
+}
+
+#[cfg(unix)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "Probe the host's locale once on the provider worker, including when the provider itself links musl"
+)]
+fn select_ctype(program: Option<&str>, inherited: &[String]) -> String {
+    const UTF8_FALLBACK: &str = "C.UTF-8";
+    let Some(program) = program else {
+        return inherited
+            .first()
+            .map(String::as_str)
+            .unwrap_or(UTF8_FALLBACK)
+            .to_owned();
+    };
+    let host_locale = |ctype: &str| {
+        let mut command = Command::new(program);
+        command
+            .env_remove("LC_ALL")
+            .env_remove("LANGUAGE")
+            .env("LANG", "C")
+            .env("LC_MESSAGES", "C")
+            .env("LC_CTYPE", ctype);
+        command
+    };
+    for candidate in
+        inherited
+            .iter()
+            .map(String::as_str)
+            .chain([UTF8_FALLBACK, "UTF-8", "en_US.UTF-8"])
+    {
+        if host_locale(candidate)
+            .arg("charmap")
+            .output()
+            .is_ok_and(|output| {
+                output.status.success()
+                    && std::str::from_utf8(&output.stdout)
+                        .is_ok_and(|output| has_utf8_charmap(output.trim()))
+            })
+        {
+            return candidate.to_owned();
+        }
+    }
+    // A host may have a single language-specific locale without an alias for any
+    // of the usual UTF-8 names. `locale -a` reports the names accepted by that host.
+    host_locale("C")
+        .arg("-a")
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .and_then(|locales| {
+            locales
+                .lines()
+                .find(|locale| has_utf8_charmap(locale))
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "C".to_owned())
 }
 
 #[cfg(windows)]
@@ -208,7 +301,7 @@ pub(crate) fn write_target_list(
     Ok(())
 }
 
-fn drain(mut reader: impl Read) -> std::io::Result<Vec<u8>> {
+fn drain(mut reader: impl Read, limit_reached: &AtomicBool) -> std::io::Result<Vec<u8>> {
     let mut buffer = [0; 8192];
     let mut output = Vec::new();
     loop {
@@ -216,10 +309,57 @@ fn drain(mut reader: impl Read) -> std::io::Result<Vec<u8>> {
         if count == 0 {
             return Ok(output);
         }
-        if output.len() <= OUTPUT_LIMIT {
-            output.extend_from_slice(&buffer[..count]);
+        if count > OUTPUT_LIMIT - output.len() {
+            limit_reached.store(true, Ordering::Relaxed);
+            return Ok(output);
         }
+        output.extend_from_slice(&buffer[..count]);
     }
+}
+
+#[derive(Clone, Copy)]
+enum ExitPolicy {
+    Success,
+    AllowMissingInfoTargets,
+}
+
+impl ExitPolicy {
+    fn accepts_failure(self, status: ExitStatus, stderr: &str) -> bool {
+        matches!(self, Self::AllowMissingInfoTargets)
+            && status.code() == Some(1)
+            && stderr.lines().filter(|line| line.starts_with("svn: E")).eq([
+                "svn: E200009: Could not display info for all targets because some targets don't exist",
+            ])
+    }
+}
+
+pub(crate) fn info_allowing_missing_targets(
+    root: &Path,
+    targets: &[OsString],
+    cancellation: &Cancellation,
+) -> Result<String, RpcError> {
+    let args = [
+        "info",
+        "--xml",
+        "--depth",
+        "empty",
+        "--non-interactive",
+        "--",
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .chain(targets.iter().cloned())
+    .collect::<Vec<_>>();
+    cancellation.check()?;
+    run_client(
+        client(cancellation)?,
+        Some(root),
+        &args,
+        None,
+        Duration::from_secs(300),
+        cancellation,
+        ExitPolicy::AllowMissingInfoTargets,
+    )
 }
 
 pub fn run(
@@ -237,9 +377,14 @@ pub fn run(
         password,
         timeout,
         cancellation,
+        ExitPolicy::Success,
     )
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "The provider runs SVN on its worker threads and manages standard-library process groups and pipes"
+)]
 fn run_client(
     client: &Client,
     cwd: Option<&Path>,
@@ -247,6 +392,7 @@ fn run_client(
     password: Option<&str>,
     timeout: Duration,
     cancellation: &Cancellation,
+    exit_policy: ExitPolicy,
 ) -> Result<String, RpcError> {
     cancellation.check()?;
     let mut command = client.command(args)?;
@@ -276,8 +422,15 @@ fn run_client(
         .stderr
         .take()
         .ok_or_else(|| RpcError::new("io", "Missing SVN error pipe."))?;
-    let stdout = thread::spawn(move || drain(stdout));
-    let stderr = thread::spawn(move || drain(stderr));
+    let limit_reached = Arc::new(AtomicBool::new(false));
+    let stdout = thread::spawn({
+        let limit_reached = limit_reached.clone();
+        move || drain(stdout, &limit_reached)
+    });
+    let stderr = thread::spawn({
+        let limit_reached = limit_reached.clone();
+        move || drain(stderr, &limit_reached)
+    });
 
     let result = (|| {
         if let Some(password) = password {
@@ -298,7 +451,13 @@ fn run_client(
         let start = Instant::now();
         let mut poll_interval = Duration::from_millis(1);
         loop {
-            if let Some(status) = child.try_wait()? {
+            if limit_reached.load(Ordering::Relaxed) {
+                break Err(output_limit());
+            }
+            if stdout.is_finished()
+                && stderr.is_finished()
+                && let Some(status) = child.try_wait()?
+            {
                 break Ok(status);
             }
             cancellation.check()?;
@@ -314,10 +473,10 @@ fn run_client(
     if let Err(error) = result {
         #[cfg(unix)]
         if unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) } != 0 {
-            eprintln!(
-                "Unable to stop SVN process group: {}",
-                std::io::Error::last_os_error()
-            );
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                eprintln!("Unable to stop SVN process group: {error}");
+            }
         }
         stop_and_reap(&mut child);
         return Err(error);
@@ -329,19 +488,18 @@ fn run_client(
     let stderr = stderr
         .join()
         .map_err(|_| RpcError::new("io", "Unable to read SVN errors."))??;
-    if stdout.len() > OUTPUT_LIMIT || stderr.len() > OUTPUT_LIMIT {
-        return Err(RpcError::new(
-            "output_limit",
-            "SVN returned too much output. Narrow the file or revision scope.",
-        ));
+    if limit_reached.load(Ordering::Relaxed) {
+        return Err(output_limit());
     }
     if !status.success() {
         let message = diagnostic_text(&stderr);
-        let message = match password {
-            Some(secret) if !secret.is_empty() => message.replace(secret, "[redacted]"),
-            _ => message.trim().to_owned(),
-        };
-        return Err(RpcError::svn(message, status.code()));
+        if !exit_policy.accepts_failure(status, &message) {
+            let message = match password {
+                Some(secret) if !secret.is_empty() => message.replace(secret, "[redacted]"),
+                _ => message.trim().to_owned(),
+            };
+            return Err(RpcError::svn(message, status.code()));
+        }
     }
     match String::from_utf8(stdout) {
         Ok(output) => Ok(output),
@@ -355,6 +513,13 @@ fn run_client(
         }
         Err(_) => Err(binary_output()),
     }
+}
+
+fn output_limit() -> RpcError {
+    RpcError::new(
+        "output_limit",
+        "SVN returned too much output. Narrow the file or revision scope.",
+    )
 }
 
 fn binary_output() -> RpcError {
@@ -388,6 +553,11 @@ mod tests {
     use super::*;
     use std::{fs, os::unix::fs::PermissionsExt as _};
 
+    fn executable(path: &Path, script: &str) {
+        fs::write(path, script).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
     #[test]
     fn selects_the_first_compatible_subversion_client() {
         let directory = tempfile::tempdir().unwrap();
@@ -397,8 +567,7 @@ mod tests {
             "#!/bin/sh\necho 1.9.7\n",
             "#!/bin/sh\necho 1.14.5\n",
         ]) {
-            fs::write(path, script).unwrap();
-            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+            executable(path, script);
         }
         let selected = select_client(paths.clone(), &Cancellation::default()).unwrap();
         assert_eq!(selected.path, paths[2]);
@@ -407,6 +576,109 @@ mod tests {
             .expect("all clients were rejected");
         assert_eq!(error.kind, "svn_version");
         assert!(error.message.contains("1.9.7"));
+    }
+
+    #[test]
+    fn uses_utf8_locales_supported_by_the_host() {
+        let directory = tempfile::tempdir().unwrap();
+        let locale = directory.path().join("locale");
+        executable(
+            &locale,
+            r#"#!/bin/sh
+case "$1:$LC_CTYPE" in
+    charmap:zh_CN.UTF-8) printf 'UTF-8\n';;
+    -a:C) printf 'C\nPOSIX\ntr_TR.utf8\n';;
+    *) printf 'ANSI_X3.4-1968\n';;
+esac
+"#,
+        );
+        let locale = locale.to_str();
+        assert_eq!(select_ctype(locale, &["zh_CN.UTF-8".into()]), "zh_CN.UTF-8");
+        assert_eq!(select_ctype(locale, &[]), "tr_TR.utf8");
+    }
+
+    #[test]
+    fn terminates_commands_when_either_stream_exceeds_the_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        let client = Client {
+            path: directory.path().join("svn"),
+            version: "1.14.5".into(),
+        };
+        executable(
+            &client.path,
+            r#"#!/bin/sh
+if [ "$1" = "stderr" ]; then
+    dd if=/dev/zero bs=1048576 count=33 >&2
+else
+    dd if=/dev/zero bs=1048576 count=33
+fi
+sleep 30
+"#,
+        );
+        for stream in ["stdout", "stderr"] {
+            let error = run_client(
+                &client,
+                None,
+                &[stream.into()],
+                None,
+                Duration::from_secs(10),
+                &Cancellation::default(),
+                ExitPolicy::Success,
+            )
+            .expect_err("limit exceeded");
+            assert_eq!(error.kind, "output_limit");
+        }
+    }
+
+    #[test]
+    fn accepts_partial_info_xml_when_a_target_disappears() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        run_test_svn("svnadmin", root, &["create".into(), "repo".into()]);
+        let repo_url = format!("file://{}/repo", root.display());
+        run_test_svn(
+            "svn",
+            root,
+            &["checkout".into(), repo_url.into(), "working".into()],
+        );
+        let working = root.join("working");
+        fs::create_dir(working.join("directory")).unwrap();
+        run_test_svn("svn", &working, &["add".into(), "directory".into()]);
+        run_test_svn(
+            "svn",
+            &working,
+            &["commit".into(), "-m".into(), "test".into()],
+        );
+        run_test_svn("svn", &working, &["delete".into(), "directory".into()]);
+
+        let output = info_allowing_missing_targets(
+            &working,
+            &["directory@".into(), "removed@".into()],
+            &Cancellation::default(),
+        )
+        .unwrap();
+        let document = roxmltree::Document::parse(&output).unwrap();
+        let entry = document.root_element().first_element_child().unwrap();
+        assert_eq!(entry.attribute("path"), Some("directory"));
+        assert_eq!(entry.attribute("kind"), Some("dir"));
+        assert!(entry.next_sibling_element().is_none());
+    }
+
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "The test creates a local SVN fixture"
+    )]
+    fn run_test_svn(executable: &str, root: &Path, args: &[OsString]) {
+        let output = Command::new(executable)
+            .args(args)
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }
 
@@ -495,6 +767,10 @@ mod windows {
         Ok(encoded)
     }
 
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "Windows Job Object assignment needs the standard-library child process handle"
+    )]
     pub(super) fn spawn(mut command: Command) -> io::Result<(Child, OwnedHandle)> {
         let handle = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
         if handle.is_null() {

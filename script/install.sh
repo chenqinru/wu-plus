@@ -7,10 +7,14 @@ set -eu
 
 cleanup() {
     if [ "$dmg_mounted" = true ]; then
-        hdiutil detach "$mount_point" >/dev/null || return
+        if hdiutil detach "$mount_point" >/dev/null; then
+            dmg_mounted=false
+        else
+            echo "Could not detach the disk image at $mount_point." >&2
+        fi
     fi
-    if [ -n "$mount_point" ] && [ -d "$mount_point" ]; then
-        rmdir "$mount_point"
+    if [ "$dmg_mounted" = false ] && [ -n "$mount_point" ] && [ -d "$mount_point" ]; then
+        rmdir "$mount_point" || echo "Could not remove the mount directory $mount_point." >&2
     fi
     rm -rf "$temp"
 }
@@ -34,11 +38,6 @@ main() {
     repo="chenqinru/wu-plus"
     version="${WU_VERSION:-${ZED_VERSION:-latest}}"
     bundle_path="${WU_BUNDLE_PATH:-${ZED_BUNDLE_PATH:-}}"
-    if [ "$version" = "latest" ]; then
-        download_base="https://github.com/$repo/releases/latest/download"
-    else
-        download_base="https://github.com/$repo/releases/download/wu-plus-v$version"
-    fi
     # Use TMPDIR if available (for environments with non-standard temp directories)
     if [ -n "${TMPDIR:-}" ] && [ -d "${TMPDIR}" ]; then
         temp="$(mktemp -d "$TMPDIR/wu-plus-XXXXXX")"
@@ -84,6 +83,20 @@ main() {
             echo "Could not find 'curl' or 'wget' in your path"
             exit 1
         fi
+        if [ "$version" = "latest" ]; then
+            version="$(curl "https://github.com/$repo/releases/latest/download/version.txt")"
+        fi
+        case "$version" in
+            *[!0-9.]*)
+                echo "Invalid Wu Plus release version: $version" >&2
+                exit 1
+                ;;
+        esac
+        if ! printf '%s\n' "$version" | grep -Eq '^[0-9]+(\.[0-9]+){2,3}$'; then
+            echo "Invalid Wu Plus release version: $version" >&2
+            exit 1
+        fi
+        download_base="https://github.com/$repo/releases/download/wu-plus-v$version"
     fi
 
     "$platform" "$@"
@@ -112,14 +125,39 @@ main() {
     fi
 }
 
-linux() {
+prepare_bundle() {
+    asset="$1"
     if [ -n "$bundle_path" ]; then
-        cp "$bundle_path" "$temp/wu-plus-linux-$arch.tar.gz"
-    else
-        echo "Downloading Wu Plus version: $version"
-        curl "$download_base/wu-plus-linux-$arch.tar.gz" > "$temp/wu-plus-linux-$arch.tar.gz"
+        cp "$bundle_path" "$temp/$asset"
+        return
     fi
 
+    echo "Downloading Wu Plus version: $version"
+    curl "$download_base/SHA256SUMS" > "$temp/SHA256SUMS"
+    if ! expected="$(awk -v name="$asset" '
+        NF == 2 && $2 == name && $1 ~ /^[0-9a-f]+$/ && length($1) == 64 { sum = $1; count++ }
+        END { if (count == 1) print sum; else exit 1 }
+    ' "$temp/SHA256SUMS")"; then
+        echo "Expected one SHA-256 checksum for $asset in the release manifest." >&2
+        exit 1
+    fi
+    curl "$download_base/$asset" > "$temp/$asset"
+    if command -v sha256sum >/dev/null 2>&1; then
+        actual="$(sha256sum < "$temp/$asset")"
+    elif command -v shasum >/dev/null 2>&1; then
+        actual="$(shasum -a 256 < "$temp/$asset")"
+    else
+        echo "Could not find 'sha256sum' or 'shasum' in your path." >&2
+        exit 1
+    fi
+    if [ "${actual%% *}" != "$expected" ]; then
+        echo "SHA-256 checksum mismatch for $asset." >&2
+        exit 1
+    fi
+}
+
+linux() {
+    prepare_bundle "wu-plus-linux-$arch.tar.gz"
     app="wu-plus$suffix.app"
     install_dir="$HOME/.local/$app"
     mkdir "$temp/unpacked"
@@ -157,12 +195,7 @@ linux() {
 }
 
 macos() {
-    if [ -n "$bundle_path" ]; then
-        cp "$bundle_path" "$temp/Wu-Plus-$arch.dmg"
-    else
-        echo "Downloading Wu Plus version: $version"
-        curl "$download_base/Wu-Plus-$arch.dmg" > "$temp/Wu-Plus-$arch.dmg"
-    fi
+    prepare_bundle "Wu-Plus-$arch.dmg"
     # DiskImages cannot mount into temporary directories on some external volumes.
     mount_point="$(mktemp -d /tmp/wu-plus-mount.XXXXXX)"
     hdiutil attach -readonly -nobrowse "$temp/Wu-Plus-$arch.dmg" -mountpoint "$mount_point" >/dev/null

@@ -623,7 +623,6 @@
   "Show the Git file status on a tab item.": "在标签页上显示文件的 Git 状态。",
   "Show the Git panel button in the status bar.": "在状态栏中显示 Git 面板按钮。",
   "Show the Git status in the outline panel.": "在大纲面板中显示 Git 状态。",
-  "Show the Git status in the project panel.": "在项目面板中显示 Git 状态。",
   "Show version control colors on files and folders in the project panel.": "在项目面板中为有版本控制状态的文件和文件夹着色。",
   "Show the active language button in the status bar.": "在状态栏中显示当前语言按钮。",
   "Show the active line endings button in the status bar.": "在状态栏中显示当前行尾符按钮。",

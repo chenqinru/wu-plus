@@ -186,7 +186,7 @@ impl SvnPanel {
                 let diff = diff.await.map_err(|error| anyhow::anyhow!(error.message))?;
                 let diff = diff["text"]
                     .as_str()
-                    .ok_or_else(|| anyhow::anyhow!("Invalid SVN commit diff from the provider."))?;
+                    .ok_or_else(|| anyhow::anyhow!("{}", t!("Invalid SVN commit diff from the provider.")))?;
                 let prompt = build_commit_message_prompt(
                     instructions.as_deref().filter(|value| !value.trim().is_empty()),
                     &draft,
@@ -201,7 +201,7 @@ impl SvnPanel {
                 .await
             }
             .await;
-            let _ = panel.update_in(cx, |panel, window, cx| {
+            panel.update_in(cx, |panel, window, cx| {
                 if !panel
                     .commit_generation
                     .as_ref()
@@ -224,7 +224,7 @@ impl SvnPanel {
                     Ok(_) => {}
                     Err(error) => panel.commit_generation_error(error, cx),
                 }
-            });
+            }).log_err();
         });
         self.commit_generation = Some(Generation {
             client,
@@ -255,15 +255,17 @@ impl SvnPanel {
             "Couldn't write a commit message: {error}",
             error = error.to_string()
         );
-        let _ = self.workspace.update(cx, |workspace, cx| {
-            workspace.show_toast(
-                workspace::Toast::new(
-                    workspace::notifications::NotificationId::unique::<CommitMessageError>(),
-                    message.to_string(),
-                ),
-                cx,
-            );
-        });
+        self.workspace
+            .update(cx, |workspace, cx| {
+                workspace.show_toast(
+                    workspace::Toast::new(
+                        workspace::notifications::NotificationId::unique::<CommitMessageError>(),
+                        message.to_string(),
+                    ),
+                    cx,
+                );
+            })
+            .log_err();
     }
 
     pub(super) fn toggle_commit_editor_size(
@@ -308,11 +310,13 @@ impl SvnPanel {
         let panel = cx.entity();
         let generating = self.commit_generation.is_some();
         window.defer(cx, move |window, cx| {
-            let _ = workspace.update(cx, |workspace, cx| {
-                workspace.toggle_modal(window, cx, |window, cx| {
-                    CommitDraftModal::new(panel, root, url, buffer, generating, window, cx)
-                });
-            });
+            workspace
+                .update(cx, |workspace, cx| {
+                    workspace.toggle_modal(window, cx, |window, cx| {
+                        CommitDraftModal::new(panel, root, url, buffer, generating, window, cx)
+                    });
+                })
+                .log_err();
         });
     }
 
@@ -334,7 +338,9 @@ impl SvnPanel {
                         .icon_size(IconSize::Small)
                         .tooltip(Tooltip::text(t!("Stop Writing Commit Message")))
                         .on_click(move |_, _, cx| {
-                            let _ = panel.update(cx, |this, cx| this.cancel_commit_generation(cx));
+                            panel
+                                .update(cx, |this, cx| this.cancel_commit_generation(cx))
+                                .log_err();
                         }),
                 )
                 .child(
@@ -382,8 +388,9 @@ impl SvnPanel {
                         }
                     })
                     .on_click(move |_, window, cx| {
-                        let _ =
-                            panel.update(cx, |this, cx| this.generate_commit_message(window, cx));
+                        panel
+                            .update(cx, |this, cx| this.generate_commit_message(window, cx))
+                            .log_err();
                     }),
             )
             .child(
@@ -546,7 +553,7 @@ impl Render for CommitDraftModal {
             .on_action(
                 cx.listener(move |_, _: &GenerateCommitMessage, window, cx| {
                     cx.stop_propagation();
-                    let _ = panel.update(cx, |panel, cx| panel.generate_commit_message(window, cx));
+                    panel.update(cx, |panel, cx| panel.generate_commit_message(window, cx)).log_err();
                 }),
             )
             .on_action(cx.listener(|this, _: &git::Commit, window, cx| {

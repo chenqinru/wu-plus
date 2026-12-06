@@ -1,6 +1,6 @@
 use super::*;
-use changes_view::{Entry, Row, Section};
-use gpui::Anchor;
+use changes_view::{CHANGE_ROW_HEIGHT, Row, Section};
+use gpui::{Anchor, list};
 use std::path::Path;
 use ui::{
     ButtonLike, CommonAnimationExt, ContextMenu, ContextMenuEntry, ElevationIndex, ListItemSpacing,
@@ -232,7 +232,7 @@ impl SvnPanel {
         ContextMenuEntry::new(label)
             .disabled(disabled)
             .handler(move |window, cx| {
-                let _ = panel.update(cx, |this, cx| {
+                panel.update(cx, |this, cx| {
                     if this.busy {
                         return;
                     }
@@ -254,13 +254,7 @@ impl SvnPanel {
                         }
                         MenuAction::Write(operation) => this.simple_write(operation, window, cx),
                         MenuAction::UpdateAll => this.confirm_all_updates(window, cx),
-                        MenuAction::Refresh => {
-                            if this.history.visible {
-                                this.load_history(false, window, cx);
-                            } else {
-                                this.refresh(true, window, cx);
-                            }
-                        }
+                        MenuAction::Refresh => this.refresh_view(window, cx),
                         MenuAction::RemoteStatus => this.run(
                             "status",
                             json!({"remote":true,"ignored":this.view_options.show_ignored,"diff_stats":true}),
@@ -283,7 +277,7 @@ impl SvnPanel {
                         }
                         MenuAction::VerifyCertificate => this.certificate(window, cx),
                     }
-                });
+                }).log_err();
             })
     }
 
@@ -311,33 +305,33 @@ impl SvnPanel {
             ContextMenuEntry::new(label)
                 .disabled(!enabled)
                 .handler(move |window, cx| {
-                    let _ = panel.update(cx, |this, cx| {
-                        if this.busy {
-                            return;
-                        }
-                        this.active_directory = None;
-                        this.active_path = Some(path.clone());
-                        match action {
-                            MenuAction::Form(kind) => {
-                                this.start_form_for(kind, path.clone(), true, window, cx)
+                    panel
+                        .update(cx, |this, cx| {
+                            if this.busy {
+                                return;
                             }
-                            MenuAction::Read(operation, output) => this.run(
-                                "read",
-                                json!({"operation":operation,"path":path}),
-                                output,
-                                window,
-                                cx,
-                            ),
-                            MenuAction::Write(operation) => {
-                                this.write_paths(operation, vec![path.clone()], window, cx)
+                            this.active_directory = None;
+                            this.active_path = Some(path.clone());
+                            match action {
+                                MenuAction::Form(kind) => {
+                                    this.start_form_for(kind, path.clone(), true, window, cx);
+                                }
+                                MenuAction::Read(operation, output) => this.run(
+                                    "read",
+                                    json!({"operation":operation,"path":path}),
+                                    output,
+                                    window,
+                                    cx,
+                                ),
+                                MenuAction::Write(operation) => {
+                                    this.write_paths(operation, vec![path.clone()], window, cx);
+                                }
+                                MenuAction::FileHistory => this.open_log(&path, window, cx),
+                                _ => {}
                             }
-                            MenuAction::FileHistory => {
-                                this.open_log(&path, window, cx);
-                            }
-                            _ => {}
-                        }
-                        cx.notify();
-                    });
+                            cx.notify();
+                        })
+                        .log_err();
                 })
         };
         ContextMenu::build(window, cx, |menu, _, cx| {
@@ -360,9 +354,11 @@ impl SvnPanel {
                         ContextMenuEntry::new(t!("Include in SVN Commit"))
                             .toggle(ui::IconPosition::End, selected)
                             .handler(move |_, cx| {
-                                let _ = select_panel.update(cx, |this, cx| {
-                                    this.select_change(select_path.clone(), !selected, cx)
-                                });
+                                select_panel
+                                    .update(cx, |this, cx| {
+                                        this.select_change(select_path.clone(), !selected, cx)
+                                    })
+                                    .log_err();
                             }),
                     )
                 })
@@ -370,9 +366,11 @@ impl SvnPanel {
                     ContextMenuEntry::new(t!("Open File"))
                         .disabled(!available)
                         .handler(move |window, cx| {
-                            let _ = open_panel.update(cx, |this, cx| {
-                                this.open_file(open_path.clone(), window, cx)
-                            });
+                            open_panel
+                                .update(cx, |this, cx| {
+                                    this.open_file(open_path.clone(), window, cx)
+                                })
+                                .log_err();
                         }),
                 )
                 .item(entry(
@@ -483,7 +481,7 @@ impl SvnPanel {
                 ButtonLike::new_rounded_right("svn-actions-trigger")
                     .layer(ElevationIndex::ModalSurface)
                     .size(ButtonSize::Compact)
-                    .disabled(self.client.is_none() || self.busy)
+                    .disabled(self.busy)
                     .child(Icon::new(IconName::ChevronDown).size(IconSize::XSmall)),
                 Tooltip::text(t!("Actions")),
             )
@@ -491,7 +489,7 @@ impl SvnPanel {
             menu.trigger_with_tooltip(
                 IconButton::new("svn-actions-trigger", IconName::Ellipsis)
                     .icon_size(IconSize::Small)
-                    .disabled(self.client.is_none() || self.busy),
+                    .disabled(self.busy),
                 Tooltip::text(t!("Actions")),
             )
         };
@@ -499,13 +497,16 @@ impl SvnPanel {
             .menu(move |window, cx| {
                 let entry = |label, action| (label, action);
                 let form = |kind: Kind| (kind.label(), MenuAction::Form(kind));
+                let connected = panel
+                    .read_with(cx, |panel, _| panel.has_provider_connection())
+                    .unwrap_or(false);
                 Some(ContextMenu::build(window, cx, |menu, _, cx| {
                     let mut menu = menu
                         .item(Self::action_entry(
                             panel.clone(),
                             Kind::Checkout.label(),
                             MenuAction::Form(Kind::Checkout),
-                            false,
+                            !connected,
                         ))
                         .item(Self::action_entry(
                             panel.clone(),
@@ -552,6 +553,9 @@ impl SvnPanel {
                             MenuAction::SelectAll(false),
                             !has_selected,
                         ));
+                    if !connected {
+                        return menu;
+                    }
                     let groups = [
                         (
                             t!("Changes"),
@@ -669,18 +673,39 @@ impl SvnPanel {
 
     pub(super) fn select_paths(
         &mut self,
-        paths: Vec<String>,
+        paths: impl IntoIterator<Item = String>,
         checked: bool,
         cx: &mut Context<Self>,
     ) {
-        let active = self.active_path.clone();
-        let directory = self.active_directory.take();
-        for path in paths {
-            self.select_change(path, checked, cx);
+        let linked = self
+            .repo()
+            .into_iter()
+            .flat_map(|repo| &repo.entries)
+            .filter_map(|entry| {
+                let other = entry.moved_from.as_ref().or(entry.moved_to.as_ref())?;
+                Some((entry.path.as_str(), other))
+            })
+            .collect::<BTreeMap<_, _>>();
+        let paths = paths
+            .into_iter()
+            .flat_map(|path| {
+                let other = linked.get(path.as_str()).map(|other| (*other).clone());
+                std::iter::once(path).chain(other)
+            })
+            .collect::<Vec<_>>();
+        let previous_count = self.selected_paths.len();
+        if checked {
+            self.selected_paths.extend(paths);
+        } else {
+            for path in paths {
+                self.selected_paths.remove(&path);
+            }
         }
-        self.active_path = active;
-        self.active_directory = directory;
-        cx.notify();
+        if self.selected_paths.len() != previous_count {
+            self.invalidate_selection_rows();
+            self.cancel_commit_generation(cx);
+            cx.notify();
+        }
     }
 
     fn worktree_diff_available(&self) -> bool {
@@ -708,7 +733,8 @@ impl SvnPanel {
         let all = !paths.is_empty() && paths.iter().all(|path| self.selected_paths.contains(path));
         let diff_available = self.worktree_diff_available();
         let diff_total = self.diff_totals();
-        let ready = self.client.is_some() && !self.busy;
+        let connected = self.has_provider_connection();
+        let ready = connected && !self.busy;
         h_flex()
             .min_h(ui::Tab::container_height(cx))
             .w_full()
@@ -752,6 +778,9 @@ impl SvnPanel {
                 h_flex()
                     .flex_none()
                     .gap_1()
+                    .when(!connected && !self.busy && !self.scanning, |tools| {
+                        tools.child(self.refresh_button(cx))
+                    })
                     .when(self.history.visible, |tools| {
                         tools
                             .child(
@@ -1020,8 +1049,8 @@ impl SvnPanel {
                             return None;
                         }
                         let client = panel.client.clone()?;
-                        let params =
-                            panel.repository_params(&copy.root, json!({"operation":"switch_targets"}));
+                        let params = panel
+                            .repository_params(&copy.root, json!({"operation":"switch_targets"}));
                         Some((client, params))
                     })
                     .ok()??;
@@ -1054,7 +1083,7 @@ impl SvnPanel {
             .into_any_element()
     }
 
-    fn render_changes(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(repo) = self.repo() else {
             return gpui::Empty.into_any_element();
         };
@@ -1063,81 +1092,119 @@ impl SvnPanel {
                 .child(self.refresh_button(cx))
                 .into_any_element();
         }
-        let groups = self.change_groups();
-        if groups.is_empty() {
+        self.update_change_rows(window);
+        if self.change_list.rows.is_empty() {
             return panel_placeholder(t!("No changes to commit"), false).into_any_element();
         }
-        let root = repo.copy.root.clone();
-        v_flex()
-            .flex_none()
+        let state = self.change_list.state.clone();
+        div()
+            .id("svn-panel-content")
+            .relative()
+            .flex_1()
+            .min_h_0()
             .min_w_0()
-            .children(groups.into_iter().map(|group| {
-                let section = group.section;
-                let collapsed = self.collapsed_groups.contains(&section);
-                let name = section.test_id();
-                v_flex()
-                    .when_some(section.label(), |group_row, label| {
-                        group_row.child(
-                            h_flex()
-                                .id(format!("svn-section-{name}"))
-                                .h(rems(1.75))
-                                .w_full()
-                                .pl_2p5()
-                                .pr_1()
-                                .gap_1p5()
-                                .border_1()
-                                .border_r_2()
-                                .cursor_pointer()
-                                .hover(|row| row.bg(cx.theme().colors().ghost_element_hover))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.focus.focus(window, cx);
-                                    if !this.collapsed_groups.insert(section) {
-                                        this.collapsed_groups.remove(&section);
-                                    }
-                                    cx.notify();
-                                }))
-                                .child(
-                                    Icon::new(if collapsed {
-                                        IconName::ChevronRight
-                                    } else {
-                                        IconName::ChevronDown
-                                    })
-                                    .size(IconSize::XSmall)
-                                    .color(Color::Muted),
-                                )
-                                .child(Label::new(label).size(LabelSize::Small).color(Color::Muted))
-                                .child(div().flex_1())
-                                .children(self.selection_checkbox(
-                                    format!("svn-section-select-{name}"),
-                                    group.paths,
-                                    cx,
-                                )),
-                        )
-                    })
-                    .children(group.rows.into_iter().map(|row| match row {
-                        Entry::Change { change, depth } => {
-                            self.render_change_row(change, depth, &root, window, cx)
-                        }
-                        Entry::Directory {
-                            path,
-                            name,
-                            depth,
-                            change,
-                            paths,
-                            collapsed,
-                        } => self.render_directory_row(
-                            section, path, name, depth, change, paths, collapsed, &root, window, cx,
-                        ),
-                    }))
-            }))
+            .child(list(state.clone(), cx.processor(Self::render_changes_row)).size_full())
+            .vertical_scrollbar_for(&state, window, cx)
             .into_any_element()
+    }
+
+    fn render_changes_row(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(repo) = self.repo() else {
+            return gpui::Empty.into_any_element();
+        };
+        let root = &repo.copy.root;
+        match self.change_list.rows.get(index) {
+            Some(Row::Section {
+                section,
+                paths,
+                collapsed,
+            }) => {
+                let section = *section;
+                let Some(label) = section.label() else {
+                    return gpui::Empty.into_any_element();
+                };
+                let name = section.test_id();
+                h_flex()
+                    .id(format!("svn-section-{name}"))
+                    .h(CHANGE_ROW_HEIGHT)
+                    .w_full()
+                    .pl_2p5()
+                    .pr_1()
+                    .gap_1p5()
+                    .border_1()
+                    .border_r_2()
+                    .cursor_pointer()
+                    .hover(|row| row.bg(cx.theme().colors().ghost_element_hover))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.focus.focus(window, cx);
+                        if !this.collapsed_groups.insert(section) {
+                            this.collapsed_groups.remove(&section);
+                        }
+                        this.change_list.invalidate();
+                        cx.notify();
+                    }))
+                    .child(
+                        Icon::new(if *collapsed {
+                            IconName::ChevronRight
+                        } else {
+                            IconName::ChevronDown
+                        })
+                        .size(IconSize::XSmall)
+                        .color(Color::Muted),
+                    )
+                    .child(Label::new(label).size(LabelSize::Small).color(Color::Muted))
+                    .child(div().flex_1())
+                    .children(self.selection_checkbox(
+                        format!("svn-section-select-{name}"),
+                        paths.clone(),
+                        cx,
+                    ))
+                    .into_any_element()
+            }
+            Some(Row::Change { index, depth, .. }) => repo.entries.get(*index).map_or_else(
+                || gpui::Empty.into_any_element(),
+                |change| self.render_change_row(change, *depth, root, window, cx),
+            ),
+            Some(Row::Directory {
+                section,
+                path,
+                depth,
+                change,
+                paths,
+                collapsed,
+            }) => self.render_directory_row(
+                *section,
+                path.clone(),
+                *depth,
+                change.and_then(|index| repo.entries.get(index)),
+                paths.clone(),
+                *collapsed,
+                root,
+                window,
+                cx,
+            ),
+            None => gpui::Empty.into_any_element(),
+        }
     }
 
     fn refresh_button(&self, cx: &mut Context<Self>) -> IconButton {
         IconButton::new("svn-refresh-state", IconName::RotateCw)
             .icon_size(IconSize::Small)
             .tooltip(Tooltip::text(t!("Refresh")))
-            .on_click(cx.listener(|this, _, window, cx| this.refresh(true, window, cx)))
+            .on_click(cx.listener(|this, _, window, cx| this.refresh_view(window, cx)))
+    }
+
+    fn refresh_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.history.visible && self.repo().is_some() {
+            self.load_history(false, window, cx);
+        } else {
+            self.refresh(true, window, cx);
+        }
     }
 
     fn workspace_placeholder(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -1212,7 +1279,7 @@ impl SvnPanel {
     fn selection_checkbox(
         &self,
         id: String,
-        paths: Vec<String>,
+        paths: Arc<[String]>,
         cx: &Context<Self>,
     ) -> Option<Checkbox> {
         if paths.is_empty() {
@@ -1236,7 +1303,7 @@ impl SvnPanel {
                 .on_click(cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
                     this.focus.focus(window, cx);
-                    this.select_paths(paths.clone(), !all, cx);
+                    this.select_paths(paths.iter().cloned(), !all, cx);
                 })),
         )
     }
@@ -1246,16 +1313,16 @@ impl SvnPanel {
         &self,
         section: Section,
         path: String,
-        name: &str,
         depth: usize,
         change: Option<&Change>,
-        paths: Vec<String>,
+        paths: Arc<[String]>,
         collapsed: bool,
         root: &Path,
         window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
         let id = format!("{}-{path}", section.test_id());
+        let name = path.rsplit('/').next().unwrap_or(&path);
         let key = (section, path.clone());
         let active = self.active_directory.as_ref() == Some(&key);
         let colors = cx.theme().colors();
@@ -1265,7 +1332,7 @@ impl SvnPanel {
         let row = h_flex()
             .id(format!("svn-dir-{id}"))
             .w_full()
-            .h(rems(1.75))
+            .h(CHANGE_ROW_HEIGHT)
             .pl_2p5()
             .pr_1()
             .min_w_0()
@@ -1292,15 +1359,11 @@ impl SvnPanel {
                 })
                 .size(IconSize::Small)
                 .color(Color::Muted),
-                Label::new(name.to_owned())
-                    .single_line()
-                    .truncate()
-                    .when(
-                        change.is_some_and(|entry| {
-                            matches!(entry.item.as_str(), "missing" | "deleted")
-                        }),
-                        Label::strikethrough,
-                    ),
+                Label::new(name.to_owned()).single_line().truncate().when(
+                    change
+                        .is_some_and(|entry| matches!(entry.item.as_str(), "missing" | "deleted")),
+                    Label::strikethrough,
+                ),
             ))
             .when_some(change, |row, entry| row.child(status_icon(entry.label())))
             .children(self.selection_checkbox(format!("svn-dir-select-{id}"), paths, cx))
@@ -1346,14 +1409,13 @@ impl SvnPanel {
         let key = (section, path.clone());
         self.active_path = versioned.then_some(path);
         self.active_directory = Some(key.clone());
-        match collapsed {
-            Some(true) => {
-                self.collapsed_directories.insert(key);
-            }
-            Some(false) => {
-                self.collapsed_directories.remove(&key);
-            }
-            None => {}
+        let changed = match collapsed {
+            Some(true) => self.collapsed_directories.insert(key),
+            Some(false) => self.collapsed_directories.remove(&key),
+            None => false,
+        };
+        if changed {
+            self.change_list.invalidate();
         }
         cx.notify();
     }
@@ -1439,7 +1501,7 @@ impl SvnPanel {
         let tree = self.view_options.is_tree();
         let row = h_flex()
             .id(format!("svn-entry-{path}"))
-            .h(rems(1.75))
+            .h(CHANGE_ROW_HEIGHT)
             .w_full()
             .min_w_0()
             .pl_2p5()
@@ -1608,15 +1670,18 @@ impl SvnPanel {
         if !self.focus.is_focused(window)
             || self.busy
             || self.history.visible
+            || self.commit_editor_expanded
+            || event.keystroke.modifiers != gpui::Modifiers::default()
+            || self.repo().is_none_or(|repo| repo.error.is_some())
         {
             return;
         }
         let key = event.keystroke.key.as_ref();
         if matches!(key, "pageup" | "pagedown") {
-            let height = self.scroll.bounds().size.height;
-            let mut offset = self.scroll.offset();
-            offset.y += if key == "pageup" { height } else { -height };
-            self.scroll.set_offset(offset);
+            let height = self.change_list.state.viewport_bounds().size.height;
+            self.change_list
+                .state
+                .scroll_by(if key == "pageup" { -height } else { height });
             cx.stop_propagation();
             cx.notify();
             return;
@@ -1624,58 +1689,65 @@ impl SvnPanel {
         if !matches!(key, "up" | "down" | "left" | "right" | "enter" | "space") {
             return;
         }
-        let groups = self.change_groups();
-        let visible = groups
-            .iter()
-            .flat_map(|group| group.rows.iter().map(move |entry| (group.section, entry)))
-            .collect::<Vec<_>>();
-        if visible.is_empty() {
-            return;
-        }
-        let current = visible
-            .iter()
-            .position(|(section, entry)| match entry.row(*section) {
-                Row::Change(path) => {
-                    self.active_directory.is_none() && self.active_path.as_deref() == Some(path)
-                }
-                Row::Directory(section, path) => self
-                    .active_directory
-                    .as_ref()
-                    .is_some_and(|active| active.0 == section && active.1 == path),
-            });
-        let index = match (key, current) {
-            ("up", Some(index)) => index.saturating_sub(1),
-            ("up", None) => visible.len() - 1,
-            ("down", Some(index)) => (index + 1).min(visible.len() - 1),
-            (_, index) => index.unwrap_or(0),
+        self.update_change_rows(window);
+        let rows = &self.change_list.rows;
+        let current = rows.iter().position(|entry| match entry {
+            Row::Change { path, .. } => {
+                self.active_directory.is_none() && self.active_path.as_ref() == Some(path)
+            }
+            Row::Directory { section, path, .. } => self
+                .active_directory
+                .as_ref()
+                .is_some_and(|active| active.0 == *section && &active.1 == path),
+            Row::Section { .. } => false,
+        });
+        let is_selectable = |entry: &Row| !matches!(entry, Row::Section { .. });
+        let index = match key {
+            "up" => rows[..current.unwrap_or(rows.len())]
+                .iter()
+                .rposition(is_selectable)
+                .or(current),
+            "down" => {
+                let start = current.map_or(0, |index| index + 1);
+                rows[start..]
+                    .iter()
+                    .position(is_selectable)
+                    .map(|index| start + index)
+                    .or(current)
+            }
+            _ => current.or_else(|| rows.iter().position(is_selectable)),
         };
-        let (section, entry) = visible[index];
-        cx.stop_propagation();
+        let Some((index, entry)) = index.and_then(|index| rows.get(index).map(|row| (index, row)))
+        else {
+            return;
+        };
         match entry {
-            Entry::Change { change, .. } => {
-                let change = (*change).clone();
+            Row::Change { index, .. } => {
+                let Some(change) = self.repo().and_then(|repo| repo.entries.get(*index)) else {
+                    return;
+                };
                 match key {
-                    "enter" => self.activate_change(change, window, cx),
+                    "enter" => self.activate_change(change.clone(), window, cx),
                     "space" if change.committable() => {
                         let checked = self.selected_paths.contains(&change.path);
-                        self.select_change(change.path, !checked, cx);
+                        self.select_change(change.path.clone(), !checked, cx);
                     }
                     "up" | "down" => {
+                        self.active_path = Some(change.path.clone());
                         self.active_directory = None;
-                        self.active_path = Some(change.path);
                         cx.notify();
                     }
-                    _ => {}
+                    _ => return,
                 }
             }
-            Entry::Directory {
+            Row::Directory {
+                section,
                 path,
                 change,
                 paths,
                 collapsed,
                 ..
             } => {
-                let (path, versioned) = (path.clone(), change.is_some());
                 let next = match key {
                     "enter" => Some(!collapsed),
                     "left" => Some(true),
@@ -1685,12 +1757,17 @@ impl SvnPanel {
                 if key == "space" && !paths.is_empty() {
                     let paths = paths.clone();
                     let checked = paths.iter().all(|path| self.selected_paths.contains(path));
-                    self.select_paths(paths, !checked, cx);
+                    self.select_paths(paths.iter().cloned(), !checked, cx);
                 } else {
-                    self.focus_directory(section, path, versioned, next, cx);
+                    self.focus_directory(*section, path.clone(), change.is_some(), next, cx);
                 }
             }
+            Row::Section { .. } => return,
         }
+        if matches!(key, "up" | "down") {
+            self.change_list.state.scroll_to_reveal_item(index);
+        }
+        cx.stop_propagation();
     }
 
     pub(super) fn commit_selection(&self) -> Vec<String> {
@@ -1762,10 +1839,8 @@ impl SvnPanel {
         let revision = format!("r{}", repo.copy.revision);
         let count = self.commit_selection().len();
         let ready = !self.busy && self.client.is_some();
-        let enabled = ready
-            && count > 0
-            && self.commit_generation.is_none()
-            && !self.commit_editor.read(cx).text(cx).trim().is_empty();
+        let enabled =
+            ready && count > 0 && self.commit_generation.is_none() && self.commit_has_text;
         let label = if count == 0 {
             t!("Commit Selected Changes")
         } else {
@@ -1945,26 +2020,7 @@ impl Render for SvnPanel {
                             if self.history.visible {
                                 return panel.child(self.render_history(window, cx));
                             }
-                            panel.child(
-                                div()
-                                    .relative()
-                                    .flex_1()
-                                    .min_h_0()
-                                    .min_w_0()
-                                    .child(
-                                        v_flex()
-                                            .id("svn-panel-content")
-                                            .size_full()
-                                            .min_h_0()
-                                            .min_w_0()
-                                            .track_scroll(&self.scroll)
-                                            .overflow_y_scroll()
-                                            .when(self.repo().is_some(), |element| {
-                                                element.child(self.render_changes(window, cx))
-                                            }),
-                                    )
-                                    .vertical_scrollbar_for(&self.scroll, window, cx),
-                            )
+                            panel.child(self.render_changes(window, cx))
                         },
                     )
                     .when(!self.history.visible, |panel| {
@@ -2194,14 +2250,16 @@ impl picker::PickerDelegate for RepositoryPickerDelegate {
             return;
         };
         let root = self.rows[*index].root.clone();
-        let _ = self
-            .panel
-            .update(cx, |panel, cx| panel.switch_repository(root, window, cx));
+        self.panel
+            .update(cx, |panel, cx| panel.switch_repository(root, window, cx))
+            .log_err();
         self.dismissed(window, cx);
     }
 
     fn dismissed(&mut self, _: &mut Window, cx: &mut Context<picker::Picker<Self>>) {
-        let _ = self.parent.update(cx, |_, cx| cx.emit(gpui::DismissEvent));
+        self.parent
+            .update(cx, |_, cx| cx.emit(gpui::DismissEvent))
+            .log_err();
     }
 
     fn render_match(

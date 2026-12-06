@@ -1,10 +1,11 @@
 use super::*;
-use gpui::Anchor;
+use gpui::{Anchor, ListAlignment, ListOffset, ListState};
 use serde::Serialize;
 use std::path::Path;
 use ui::{ContextMenu, ContextMenuEntry, IconPosition, PopoverMenu};
 
 const VIEW_OPTIONS_KEY: &str = "svn-panel-view-options";
+pub(super) const CHANGE_ROW_HEIGHT: gpui::Rems = rems(1.75);
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -84,64 +85,120 @@ impl Section {
     }
 }
 
-type Changes<'a> = Vec<&'a Change>;
+type Changes<'a> = Vec<(usize, &'a Change)>;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Row<'a> {
-    Change(&'a str),
-    Directory(Section, &'a str),
-}
-
-pub(super) enum Entry<'a> {
+pub(super) enum Row {
+    Section {
+        section: Section,
+        paths: Arc<[String]>,
+        collapsed: bool,
+    },
     Change {
-        change: &'a Change,
+        index: usize,
+        path: String,
         depth: usize,
     },
     Directory {
+        section: Section,
         path: String,
-        name: &'a str,
         depth: usize,
-        change: Option<&'a Change>,
-        paths: Vec<String>,
+        change: Option<usize>,
+        paths: Arc<[String]>,
         collapsed: bool,
     },
 }
 
-impl Entry<'_> {
-    pub fn row(&self, section: Section) -> Row<'_> {
+impl Row {
+    fn identity(&self) -> (Option<Section>, Option<&str>) {
         match self {
-            Self::Change { change, .. } => Row::Change(&change.path),
-            Self::Directory { path, .. } => Row::Directory(section, path),
+            Self::Section { section, .. } => (Some(*section), None),
+            Self::Change { path, .. } => (None, Some(path)),
+            Self::Directory { section, path, .. } => (Some(*section), Some(path)),
         }
     }
 }
 
-pub(super) struct ChangeGroup<'a> {
-    pub section: Section,
-    pub paths: Vec<String>,
-    pub rows: Vec<Entry<'a>>,
+pub(super) struct ChangeList {
+    pub state: ListState,
+    pub rows: Vec<Row>,
+    dirty: bool,
+}
+
+impl Default for ChangeList {
+    fn default() -> Self {
+        Self {
+            state: ListState::new(0, ListAlignment::Top, px(300.)),
+            rows: Vec::new(),
+            dirty: true,
+        }
+    }
+}
+
+impl ChangeList {
+    pub fn invalidate(&mut self) {
+        self.dirty = true;
+    }
+
+    pub fn scroll_to_top(&self) {
+        self.state.scroll_to(ListOffset::default());
+    }
+
+    fn replace(&mut self, rows: Vec<Row>, height: Pixels) {
+        let top = self.state.logical_scroll_top();
+        let common = self
+            .rows
+            .iter()
+            .zip(&rows)
+            .take_while(|(old, new)| old.identity() == new.identity())
+            .count();
+        if common < self.rows.len() || common < rows.len() {
+            let anchor = self.rows.get(top.item_ix).map(Row::identity);
+            let new_top = if top.item_ix == 0 && top.offset_in_item == px(0.) {
+                top
+            } else if let Some(index) =
+                anchor.and_then(|anchor| rows.iter().position(|row| row.identity() == anchor))
+            {
+                ListOffset {
+                    item_ix: index,
+                    ..top
+                }
+            } else {
+                ListOffset {
+                    item_ix: top.item_ix.min(rows.len().saturating_sub(1)),
+                    offset_in_item: px(0.),
+                }
+            };
+            self.state.splice_with_height_hints(
+                common..self.rows.len(),
+                std::iter::repeat_n(height, rows.len() - common),
+            );
+            self.state.scroll_to(new_top);
+        }
+        self.rows = rows;
+        self.dirty = false;
+    }
 }
 
 #[derive(Default)]
 struct Directory<'a> {
-    change: Option<&'a Change>,
+    change: Option<(usize, &'a Change)>,
     children: BTreeMap<&'a str, Directory<'a>>,
     files: Changes<'a>,
 }
 
 impl<'a> Directory<'a> {
-    fn insert(&mut self, change: &'a Change) {
+    fn insert(&mut self, index: usize, change: &'a Change) {
         let mut parts = change.path.split('/').peekable();
         let mut directory = self;
         while let Some(part) = parts.next() {
             if parts.peek().is_some() || change.is_dir && part != "." {
                 directory = directory.children.entry(part).or_default();
             } else {
-                directory.files.push(change);
+                directory.files.push((index, change));
                 return;
             }
         }
-        directory.change = Some(change);
+        directory.change = Some((index, change));
     }
 
     fn committable_paths(&self, paths: &mut Vec<String>) {
@@ -149,6 +206,7 @@ impl<'a> Directory<'a> {
             self.change
                 .into_iter()
                 .chain(self.files.iter().copied())
+                .map(|(_, change)| change)
                 .filter(|entry| entry.committable())
                 .map(|entry| entry.path.clone()),
         );
@@ -163,14 +221,18 @@ impl<'a> Directory<'a> {
         parent: &str,
         depth: usize,
         collapsed_directories: &BTreeSet<(Section, String)>,
-        output: &mut Vec<Entry<'a>>,
+        output: &mut Vec<Row>,
     ) {
         for (name, folder) in self.children {
             if folder.children.is_empty()
                 && folder.files.is_empty()
-                && let Some(change) = folder.change
+                && let Some((index, change)) = folder.change
             {
-                output.push(Entry::Change { change, depth });
+                output.push(Row::Change {
+                    index,
+                    path: change.path.clone(),
+                    depth,
+                });
                 continue;
             }
             let path = if parent.is_empty() {
@@ -181,23 +243,23 @@ impl<'a> Directory<'a> {
             let collapsed = collapsed_directories.contains(&(section, path.clone()));
             let mut paths = Vec::new();
             folder.committable_paths(&mut paths);
-            output.push(Entry::Directory {
+            output.push(Row::Directory {
+                section,
                 path: path.clone(),
-                name,
                 depth,
-                change: folder.change,
-                paths,
+                change: folder.change.map(|(index, _)| index),
+                paths: paths.into(),
                 collapsed,
             });
             if !collapsed {
                 folder.rows(section, &path, depth + 1, collapsed_directories, output);
             }
         }
-        output.extend(
-            self.files
-                .into_iter()
-                .map(|change| Entry::Change { change, depth }),
-        );
+        output.extend(self.files.into_iter().map(|(index, change)| Row::Change {
+            index,
+            path: change.path.clone(),
+            depth,
+        }));
     }
 }
 
@@ -238,8 +300,9 @@ impl ViewOptions {
             ContextMenuEntry::new(label)
                 .toggle(IconPosition::End, enabled)
                 .handler(move |window, cx| {
-                    let _ =
-                        panel.update(cx, |panel, cx| panel.apply_view_options(next, window, cx));
+                    panel
+                        .update(cx, |panel, cx| panel.apply_view_options(next, window, cx))
+                        .log_err();
                 })
         };
         menu.header(t!("View"))
@@ -368,16 +431,18 @@ impl SvnPanel {
                                                 options.history_graph == graph,
                                             )
                                             .handler(move |window, cx| {
-                                                let _ = panel.update(cx, |panel, cx| {
-                                                    panel.apply_view_options(
-                                                        ViewOptions {
-                                                            history_graph: graph,
-                                                            ..panel.view_options
-                                                        },
-                                                        window,
-                                                        cx,
-                                                    )
-                                                });
+                                                panel
+                                                    .update(cx, |panel, cx| {
+                                                        panel.apply_view_options(
+                                                            ViewOptions {
+                                                                history_graph: graph,
+                                                                ..panel.view_options
+                                                            },
+                                                            window,
+                                                            cx,
+                                                        )
+                                                    })
+                                                    .log_err();
                                             }),
                                     )
                                 },
@@ -405,8 +470,9 @@ impl SvnPanel {
         }
         if previous.group != options.group || previous.tree != options.tree {
             self.active_directory = None;
-            self.scroll.set_offset(gpui::point(px(0.), px(0.)));
+            self.change_list.scroll_to_top();
         }
+        self.change_list.invalidate();
         let db = db::kvp::KeyValueStore::global(cx);
         if let Ok(value) = serde_json::to_string(&options) {
             let prior = self.save_view_options.take();
@@ -425,60 +491,78 @@ impl SvnPanel {
         cx.notify();
     }
 
-    pub(super) fn change_groups(&self) -> Vec<ChangeGroup<'_>> {
+    pub(super) fn update_change_rows(&mut self, window: &Window) {
+        if self.change_list.dirty {
+            let rows = self.change_rows();
+            self.change_list
+                .replace(rows, CHANGE_ROW_HEIGHT.to_pixels(window.rem_size()));
+        }
+    }
+
+    pub(super) fn invalidate_selection_rows(&mut self) {
+        if self.view_options.group == Group::Selection {
+            self.change_list.invalidate();
+        }
+    }
+
+    fn change_rows(&self) -> Vec<Row> {
         let Some(repo) = self.repo() else {
             return Vec::new();
         };
         let options = self.view_options;
         let mut grouped: BTreeMap<Section, Changes<'_>> = BTreeMap::new();
-        for entry in &repo.entries {
+        for (index, entry) in repo.entries.iter().enumerate() {
             if entry.item != "ignored" || options.show_ignored {
                 grouped
                     .entry(options.section(entry, &self.selected_paths))
                     .or_default()
-                    .push(entry);
+                    .push((index, entry));
             }
         }
 
-        Section::ORDER
-            .into_iter()
-            .filter_map(|section| {
-                let mut entries = grouped.remove(&section)?;
+        let mut rows = Vec::new();
+        for section in Section::ORDER {
+            let Some(mut entries) = grouped.remove(&section) else {
+                continue;
+            };
+            let collapsed = self.collapsed_groups.contains(&section);
+            if section != Section::All {
                 let paths = entries
                     .iter()
-                    .filter(|entry| entry.committable())
-                    .map(|entry| entry.path.clone())
-                    .collect();
-                let rows = if self.collapsed_groups.contains(&section) {
-                    Vec::new()
-                } else if options.tree {
-                    let mut tree = Directory::default();
-                    for entry in entries {
-                        tree.insert(entry);
-                    }
-                    let mut rows = Vec::new();
-                    tree.rows(section, "", 0, &self.collapsed_directories, &mut rows);
-                    rows
-                } else {
-                    if options.sort == Sort::Name {
-                        entries.sort_by(|left, right| {
-                            Path::new(&left.path)
-                                .file_name()
-                                .cmp(&Path::new(&right.path).file_name())
-                                .then_with(|| left.path.cmp(&right.path))
-                        });
-                    }
-                    entries
-                        .into_iter()
-                        .map(|change| Entry::Change { change, depth: 0 })
-                        .collect()
-                };
-                Some(ChangeGroup {
+                    .filter(|(_, entry)| entry.committable())
+                    .map(|(_, entry)| entry.path.clone())
+                    .collect::<Vec<_>>();
+                rows.push(Row::Section {
                     section,
-                    paths,
-                    rows,
-                })
-            })
-            .collect()
+                    paths: paths.into(),
+                    collapsed,
+                });
+            }
+            if collapsed {
+                continue;
+            }
+            if options.tree {
+                let mut tree = Directory::default();
+                for (index, entry) in entries {
+                    tree.insert(index, entry);
+                }
+                tree.rows(section, "", 0, &self.collapsed_directories, &mut rows);
+            } else {
+                if options.sort == Sort::Name {
+                    entries.sort_by(|(_, left), (_, right)| {
+                        Path::new(&left.path)
+                            .file_name()
+                            .cmp(&Path::new(&right.path).file_name())
+                            .then_with(|| left.path.cmp(&right.path))
+                    });
+                }
+                rows.extend(entries.into_iter().map(|(index, change)| Row::Change {
+                    index,
+                    path: change.path.clone(),
+                    depth: 0,
+                }));
+            }
+        }
+        rows
     }
 }

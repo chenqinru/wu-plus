@@ -4,6 +4,14 @@ All notable user-facing changes to Wu are listed here, newest first.
 
 ## Unreleased
 
+## 1.6.0.2 - 2026-12-06
+
+- 修复 SVN 后台断开后无法刷新或重试历史记录的问题。改进请求取消、凭据保存和冲突处理。
+- 改进大型 SVN 工作副本的变更列表与历史查询，修复带 `@` 的路径、仅大小写不同的重命名和中文文件名的兼容问题。
+- 修复 Windows 应用内更新遗漏 SVN 后台和客户端的问题。更新失败时会重试并恢复旧文件，开发版和正式版各自注册链接协议。
+- 修复重复打开同一文件预览时标签被关闭的问题，恢复透明主题的编辑器标题栏样式。
+- 加强安装包 SHA-256 校验，并在发布附件中提供发行说明和校验清单。
+
 ## 1.6.0 - 2026-12-03
 
 - Add support for opening projects in Dev Containers.
