@@ -320,6 +320,14 @@ impl LspAdapter for ExtensionLspAdapter {
             .unwrap_or_default()
     }
 
+    fn is_opt_in_for(&self, language: &LanguageName) -> bool {
+        self.extension
+            .manifest()
+            .language_servers
+            .get(&self.language_server_id)
+            .is_some_and(|server| server.is_opt_in_for(language))
+    }
+
     async fn initialization_options(
         self: Arc<Self>,
         delegate: &Arc<dyn LspAdapterDelegate>,
@@ -530,9 +538,11 @@ fn labels_from_extension(
         .map(|label| {
             let label = label?;
             let runs = if label.code.is_empty() {
-                Vec::new()
+                Arc::default()
             } else {
-                language.highlight_text(&label.code.as_str().into(), 0..label.code.len())
+                language
+                    .highlight_text_resolved(label.code.as_str(), 0..label.code.len())
+                    .runs
             };
             build_code_label(&label, &runs, language)
         })

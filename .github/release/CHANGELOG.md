@@ -4,6 +4,20 @@ All notable user-facing changes to Wu are listed here, newest first.
 
 ## Unreleased
 
+## 1.7.0.1 - 2026-12-06
+
+- 同步 Wu v1.7.0，支持连接正在运行的开发容器，并改进编辑器、Git、终端和智能体对话。
+
+## 1.7.0 - 2026-12-06
+
+- Notify users on Wu <1.1.17 to manually reinstall once. This migration applies to upstream Wu installations.
+- Fix files dragged in from another app being ignored.
+- Fix Claude chat turns looking finished after a steer while the agent is still working.
+- Send Ctrl+S and Ctrl+T to the terminal on Windows and Linux.
+- Add attaching to a running container, from the remote projects window or the `projects: attach to running container` command.
+- Port changes from Zed 1.23.0, 1.24.4, 1.25.3, and 1.26.2.
+- Display agent chat errors in a single compact line.
+
 ## 1.6.0.2 - 2026-12-06
 
 - 修复 SVN 后台断开后无法刷新或重试历史记录的问题。改进请求取消、凭据保存和冲突处理。

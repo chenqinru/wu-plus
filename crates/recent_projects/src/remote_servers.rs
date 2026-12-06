@@ -8,7 +8,8 @@ use crate::{
 mod filter;
 
 use dev_container::{
-    DevContainerConfig, DevContainerContext, dev_container_worktree, find_devcontainer_configs,
+    DevContainerConfig, DevContainerContext, RunningContainer, attach_to_running_container,
+    dev_container_worktree, find_devcontainer_configs, list_running_containers,
     start_dev_container_with_config,
 };
 use editor::Editor;
@@ -790,6 +791,143 @@ impl ViewServerOptionsState {
     }
 }
 
+struct ContainerPickerDelegate {
+    selected_index: usize,
+    containers: Vec<RunningContainer>,
+    matching_containers: Vec<RunningContainer>,
+    loading: bool,
+    attaching: bool,
+    parent_modal: WeakEntity<RemoteServerProjects>,
+}
+
+impl ContainerPickerDelegate {
+    fn new(parent_modal: WeakEntity<RemoteServerProjects>) -> Self {
+        Self {
+            selected_index: 0,
+            containers: Vec::new(),
+            matching_containers: Vec::new(),
+            loading: true,
+            attaching: false,
+            parent_modal,
+        }
+    }
+}
+
+impl PickerDelegate for ContainerPickerDelegate {
+    type ListItem = AnyElement;
+
+    fn name() -> &'static str {
+        "running container picker"
+    }
+
+    fn match_count(&self) -> usize {
+        self.matching_containers.len()
+    }
+
+    fn selected_index(&self) -> usize {
+        self.selected_index
+    }
+
+    fn set_selected_index(
+        &mut self,
+        ix: usize,
+        _window: &mut Window,
+        _cx: &mut Context<Picker<Self>>,
+    ) {
+        self.selected_index = ix;
+    }
+
+    fn placeholder_text(&self, _window: &mut Window, _cx: &mut App) -> Arc<str> {
+        t!("Select a running container").as_str().into()
+    }
+
+    fn no_matches_text(&self, _window: &mut Window, _cx: &mut App) -> Option<SharedString> {
+        Some(if self.attaching {
+            t!("Attaching to container…")
+        } else if self.loading {
+            t!("Loading containers…")
+        } else if self.containers.is_empty() {
+            t!("No running containers")
+        } else {
+            t!("No matches")
+        })
+    }
+
+    fn update_matches(
+        &mut self,
+        query: String,
+        _window: &mut Window,
+        _cx: &mut Context<Picker<Self>>,
+    ) -> Task<()> {
+        let query = query.trim().to_lowercase();
+        self.matching_containers = self
+            .containers
+            .iter()
+            .filter(|_| !self.attaching)
+            .filter(|container| {
+                container.name.to_lowercase().contains(&query)
+                    || container.image.to_lowercase().contains(&query)
+                    || container.id.starts_with(&query)
+            })
+            .cloned()
+            .collect();
+
+        self.selected_index = std::cmp::min(
+            self.selected_index,
+            self.matching_containers.len().saturating_sub(1),
+        );
+
+        Task::ready(())
+    }
+
+    fn confirm(&mut self, secondary: bool, window: &mut Window, cx: &mut Context<Picker<Self>>) {
+        let Some(container) = self.matching_containers.get(self.selected_index).cloned() else {
+            return;
+        };
+        self.attaching = true;
+        self.matching_containers.clear();
+        cx.notify();
+        self.parent_modal
+            .update(cx, |modal, cx| {
+                modal.attach_to_container(container, secondary, window, cx);
+            })
+            .ok();
+    }
+
+    fn dismissed(&mut self, window: &mut Window, cx: &mut Context<Picker<Self>>) {
+        self.parent_modal
+            .update(cx, |modal, cx| {
+                modal.cancel(&menu::Cancel, window, cx);
+            })
+            .ok();
+    }
+
+    fn render_match(
+        &self,
+        ix: usize,
+        selected: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Picker<Self>>,
+    ) -> Option<Self::ListItem> {
+        let container = self.matching_containers.get(ix)?;
+        Some(
+            ListItem::new(("li-running-container", ix))
+                .inset(true)
+                .spacing(ui::ListItemSpacing::Sparse)
+                .toggle_state(selected)
+                .start_slot(Icon::new(IconName::Box).color(Color::Muted))
+                .child(
+                    v_flex().child(Label::new(container.name.clone())).child(
+                        Label::new(format!("{} · {}", container.image, container.status))
+                            .size(ui::LabelSize::Small)
+                            .color(Color::Muted),
+                    ),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
 enum Mode {
     Default,
     ViewServerOptions(ViewServerOptionsState),
@@ -797,6 +935,7 @@ enum Mode {
     ProjectPicker(Entity<ProjectPicker>),
     CreateRemoteServer(CreateRemoteServer),
     CreateRemoteDevContainer(CreateRemoteDevContainer),
+    AttachContainer(Entity<Picker<ContainerPickerDelegate>>),
     #[cfg(target_os = "windows")]
     AddWslDistro(AddWslDistro),
 }
@@ -813,6 +952,7 @@ impl Mode {
 enum RemoteMatch {
     AddServer,
     AddDevContainer,
+    AttachContainer,
     AddWsl,
     Separator,
     ServerHeader {
@@ -902,6 +1042,7 @@ impl RemoteServerPickerDelegate {
             if has_open_project && is_local {
                 matches.push(RemoteMatch::AddDevContainer);
             }
+            matches.push(RemoteMatch::AttachContainer);
             if cfg!(target_os = "windows") {
                 matches.push(RemoteMatch::AddWsl);
             }
@@ -1012,6 +1153,7 @@ impl RemoteServerPickerDelegate {
         };
         Some(
             h_flex()
+                .debug_selector(|| format!("remote-server-{}", server.display_host()))
                 .w_full()
                 .pt_1()
                 .px_3()
@@ -1160,6 +1302,13 @@ impl PickerDelegate for RemoteServerPickerDelegate {
                     })
                     .ok();
             }
+            RemoteMatch::AttachContainer => {
+                remote_server_projects
+                    .update(cx, |this, cx| {
+                        this.init_attach_container_mode(window, cx);
+                    })
+                    .ok();
+            }
             RemoteMatch::AddWsl => {
                 #[cfg(target_os = "windows")]
                 remote_server_projects
@@ -1273,6 +1422,12 @@ impl PickerDelegate for RemoteServerPickerDelegate {
                 ix,
                 IconName::Plus,
                 t!("Connect Dev Container"),
+                selected,
+            )),
+            RemoteMatch::AttachContainer => Some(self.render_action_item(
+                ix,
+                IconName::Plus,
+                t!("Attach to Running Container"),
                 selected,
             )),
             RemoteMatch::AddWsl => {
@@ -1468,6 +1623,18 @@ impl RemoteServerProjects {
         this
     }
 
+    pub fn new_attach_container(
+        create_new_window: bool,
+        fs: Arc<dyn Fs>,
+        window: &mut Window,
+        workspace: WeakEntity<Workspace>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut this = Self::new(create_new_window, fs, window, workspace, cx);
+        this.init_attach_container_mode(window, cx);
+        this
+    }
+
     pub fn popover(
         fs: Arc<dyn Fs>,
         workspace: WeakEntity<Workspace>,
@@ -1507,7 +1674,7 @@ impl RemoteServerProjects {
         });
         let mut read_ssh_config = RemoteSettings::get_global(cx).read_ssh_config;
         let ssh_config_updates = if read_ssh_config {
-            spawn_ssh_config_watch(fs.clone(), cx)
+            spawn_ssh_config_watch(fs.clone(), window, cx)
         } else {
             Task::ready(())
         };
@@ -1518,7 +1685,8 @@ impl RemoteServerProjects {
                 if read_ssh_config != new_read_ssh_config {
                     read_ssh_config = new_read_ssh_config;
                     if read_ssh_config {
-                        recent_projects.ssh_config_updates = spawn_ssh_config_watch(fs.clone(), cx);
+                        recent_projects.ssh_config_updates =
+                            spawn_ssh_config_watch(fs.clone(), window, cx);
                     } else {
                         recent_projects.ssh_config_servers.clear();
                         recent_projects.ssh_config_updates = Task::ready(());
@@ -1893,7 +2061,7 @@ impl RemoteServerProjects {
 
                 self.create_ssh_server(state.address_editor.clone(), window, cx);
             }
-            Mode::CreateRemoteDevContainer(_) => {}
+            Mode::CreateRemoteDevContainer(_) | Mode::AttachContainer(_) => {}
             Mode::EditNickname(state) => {
                 let text = Some(state.editor.read(cx).text(cx)).filter(|text| !text.is_empty());
                 let index = state.index;
@@ -2193,6 +2361,121 @@ impl RemoteServerProjects {
         });
         cx.emit(DismissEvent);
         cx.notify();
+    }
+
+    fn init_attach_container_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let delegate = ContainerPickerDelegate::new(cx.weak_entity());
+        let picker = cx.new(|cx| Picker::uniform_list(delegate, window, cx).embedded());
+        let use_podman = dev_container::use_podman(cx);
+
+        self.dev_container_task = Some(cx.spawn_in(window, {
+            let picker = picker.downgrade();
+            async move |this, cx| match list_running_containers(use_podman).await {
+                Ok(containers) => {
+                    picker
+                        .update_in(cx, |picker, window, cx| {
+                            picker.delegate.containers = containers;
+                            picker.delegate.loading = false;
+                            picker.refresh(window, cx);
+                        })
+                        .ok();
+                }
+                Err(error) => {
+                    log::error!("Failed to list running containers: {error:?}");
+                    this.update_in(cx, |this, window, cx| {
+                        this.mode = Mode::default_mode(&this.ssh_config_servers, cx);
+                        this.focus_handle(cx).focus(window, cx);
+                        cx.notify();
+                    })
+                    .ok();
+                    cx.prompt(
+                        gpui::PromptLevel::Critical,
+                        &t!("Failed to list containers"),
+                        Some(&error.to_string()),
+                        &[PromptButton::ok(t!("OK"))],
+                    )
+                    .await
+                    .ok();
+                }
+            }
+        }));
+
+        self.mode = Mode::AttachContainer(picker);
+        cx.notify();
+    }
+
+    fn attach_to_container(
+        &mut self,
+        container: RunningContainer,
+        secondary_confirm: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(app_state) = self
+            .workspace
+            .read_with(cx, |workspace, _| workspace.app_state().clone())
+            .log_err()
+        else {
+            return;
+        };
+        let use_podman = dev_container::use_podman(cx);
+        let replace_window = match (self.create_new_window, secondary_confirm) {
+            (true, false) | (false, true) => None,
+            (true, true) | (false, false) => window.window_handle().downcast::<MultiWorkspace>(),
+        };
+
+        self.dev_container_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let (connection, starting_directory) =
+                match attach_to_running_container(&container, use_podman).await {
+                    Ok(attached) => attached,
+                    Err(error) => {
+                        log::error!("Failed to attach to container: {error:?}");
+                        this.update_in(cx, |this, window, cx| {
+                            this.mode = Mode::default_mode(&this.ssh_config_servers, cx);
+                            this.focus_handle(cx).focus(window, cx);
+                            cx.notify();
+                        })
+                        .ok();
+                        cx.prompt(
+                            gpui::PromptLevel::Critical,
+                            &t!("Failed to attach to container"),
+                            Some(&error.to_string()),
+                            &[PromptButton::ok(t!("OK"))],
+                        )
+                        .await
+                        .ok();
+                        return;
+                    }
+                };
+
+            cx.spawn(async move |cx| {
+                let result = open_remote_project(
+                    Connection::DevContainer(connection).into(),
+                    vec![PathBuf::from(starting_directory)],
+                    app_state,
+                    OpenOptions {
+                        requesting_window: replace_window,
+                        ..OpenOptions::default()
+                    },
+                    cx,
+                )
+                .await;
+                if let Err(error) = result {
+                    log::error!("Failed to connect: {error:#}");
+                    cx.prompt(
+                        gpui::PromptLevel::Critical,
+                        &t!("Failed to connect"),
+                        Some(&error.to_string()),
+                        &[PromptButton::ok(t!("OK"))],
+                    )
+                    .await
+                    .ok();
+                }
+            })
+            .detach();
+
+            this.update(cx, |_, cx| cx.emit(DismissEvent)).ok();
+        }));
     }
 
     fn init_dev_container_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2949,7 +3232,6 @@ impl RemoteServerProjects {
         _cx: &mut Context<Self>,
     ) -> impl IntoElement {
         v_flex()
-            .min_h(rems(20.))
             .size_full()
             .child(self.default_picker.clone())
             .into_any_element()
@@ -2974,7 +3256,11 @@ impl RemoteServerProjects {
     }
 }
 
-fn spawn_ssh_config_watch(fs: Arc<dyn Fs>, cx: &Context<RemoteServerProjects>) -> Task<()> {
+fn spawn_ssh_config_watch(
+    fs: Arc<dyn Fs>,
+    window: &mut Window,
+    cx: &Context<RemoteServerProjects>,
+) -> Task<()> {
     enum ConfigSource {
         User(String),
         Global(String),
@@ -3006,7 +3292,7 @@ fn spawn_ssh_config_watch(fs: Arc<dyn Fs>, cx: &Context<RemoteServerProjects>) -
     // Combine into a single stream so that only one is parsed at once.
     let mut merged_stream = futures::stream::select_all(streams);
 
-    cx.spawn(async move |remote_server_projects, cx| {
+    cx.spawn_in(window, async move |remote_server_projects, cx| {
         let _tasks = tasks; // Keeps the background watchers alive
         let mut global_hosts = BTreeSet::default();
         let mut user_hosts = BTreeSet::default();
@@ -3023,21 +3309,13 @@ fn spawn_ssh_config_watch(fs: Arc<dyn Fs>, cx: &Context<RemoteServerProjects>) -
 
             // Sync to Model
             if remote_server_projects
-                .update(cx, |project, cx| {
+                .update_in(cx, |project, window, cx| {
                     project.ssh_config_servers = global_hosts
                         .iter()
                         .chain(user_hosts.iter())
                         .map(SharedString::from)
                         .collect();
-                    let ssh_config_servers = project.ssh_config_servers.clone();
-                    let (has_open_project, is_local) =
-                        RemoteServerProjects::workspace_flags(&project.workspace, cx);
-                    project.default_picker.update(cx, |picker, cx| {
-                        picker
-                            .delegate
-                            .reload(&ssh_config_servers, has_open_project, is_local, cx);
-                        cx.notify();
-                    });
+                    project.refresh_default_picker(window, cx);
                     cx.notify();
                 })
                 .is_err()
@@ -3067,6 +3345,7 @@ impl Focusable for RemoteServerProjects {
         match &self.mode {
             Mode::Default => self.default_picker.focus_handle(cx),
             Mode::ProjectPicker(picker) => picker.focus_handle(cx),
+            Mode::AttachContainer(picker) => picker.focus_handle(cx),
             _ => self.focus_handle.clone(),
         }
     }
@@ -3102,6 +3381,10 @@ impl Render for RemoteServerProjects {
                 Mode::CreateRemoteDevContainer(state) => self
                     .render_create_dev_container(state, window, cx)
                     .into_any_element(),
+                Mode::AttachContainer(picker) => {
+                    picker.focus_handle(cx).focus(window, cx);
+                    v_flex().pb_1().child(picker.clone()).into_any_element()
+                }
                 Mode::EditNickname(state) => self
                     .render_edit_nickname(state, window, cx)
                     .into_any_element(),
@@ -3150,7 +3433,7 @@ mod filter_tests {
 }
 
 #[cfg(test)]
-mod create_host_tests {
+mod tests {
     use super::*;
     use gpui::TestAppContext;
 
@@ -3161,6 +3444,101 @@ mod create_host_tests {
             editor::init(cx);
             state
         })
+    }
+
+    #[gpui::test]
+    async fn test_ssh_config_changes_refresh_rendered_hosts(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+        let fs = app_state.fs.as_fake();
+        let config_path = user_ssh_config_file();
+        fs.create_dir(config_path.parent().expect("SSH config has a parent"))
+            .await
+            .expect("create SSH config directory");
+        fs.insert_file(&config_path, Vec::new()).await;
+
+        let project = Project::test(fs.clone(), [], cx).await;
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            let workspace = cx.new(|cx| Workspace::test_new(project, window, cx));
+            MultiWorkspace::new(workspace, window, cx)
+        });
+        let workspace =
+            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+        workspace.update_in(cx, |workspace, window, cx| {
+            let weak = cx.weak_entity();
+            workspace.toggle_modal(window, cx, |window, cx| {
+                RemoteServerProjects::new(false, fs.clone(), window, weak, cx)
+            });
+        });
+        cx.run_until_parked();
+
+        fs.insert_file(&config_path, b"Host alpha beta\n".to_vec())
+            .await;
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("remote-server-alpha").is_some());
+        assert!(cx.debug_bounds("remote-server-beta").is_some());
+
+        fs.insert_file(&config_path, b"Host beta\n".to_vec()).await;
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("remote-server-alpha").is_none());
+        assert!(cx.debug_bounds("remote-server-beta").is_some());
+
+        fs.insert_file(&config_path, Vec::new()).await;
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("remote-server-beta").is_none());
+    }
+
+    #[gpui::test]
+    async fn test_ssh_config_changes_refresh_filtered_hosts(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+        let fs = app_state.fs.as_fake();
+        let config_path = user_ssh_config_file();
+        fs.create_dir(config_path.parent().expect("SSH config has a parent"))
+            .await
+            .expect("create SSH config directory");
+        fs.insert_file(&config_path, b"Host beta\n".to_vec()).await;
+
+        let project = Project::test(fs.clone(), [], cx).await;
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            let workspace = cx.new(|cx| Workspace::test_new(project, window, cx));
+            MultiWorkspace::new(workspace, window, cx)
+        });
+        let workspace =
+            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+        let modal = workspace.update_in(cx, |workspace, window, cx| {
+            let weak = cx.weak_entity();
+            workspace.toggle_modal(window, cx, |window, cx| {
+                RemoteServerProjects::new(false, fs.clone(), window, weak, cx)
+            });
+            workspace
+                .active_modal::<RemoteServerProjects>(cx)
+                .expect("remote projects modal is open")
+        });
+        cx.run_until_parked();
+        modal.update_in(cx, |modal, window, cx| {
+            modal.default_picker.update(cx, |picker, cx| {
+                picker.set_query("be", window, cx);
+            });
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("remote-server-beta").is_some());
+
+        fs.insert_file(&config_path, b"Host alpha beta berry\n".to_vec())
+            .await;
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("remote-server-alpha").is_none());
+        assert!(cx.debug_bounds("remote-server-beta").is_some());
+        assert!(cx.debug_bounds("remote-server-berry").is_some());
+
+        fs.insert_file(&config_path, b"Host alpha berry\n".to_vec())
+            .await;
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("remote-server-alpha").is_none());
+        assert!(cx.debug_bounds("remote-server-beta").is_none());
+        assert!(cx.debug_bounds("remote-server-berry").is_some());
+        assert_eq!(
+            modal.read_with(cx, |modal, cx| modal.default_picker.read(cx).query(cx)),
+            "be"
+        );
     }
 
     #[gpui::test]
