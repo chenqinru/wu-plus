@@ -229,6 +229,7 @@ impl VsCodeSettings {
             status_bar: self.status_bar_settings_content(),
             activity_bar: self.activity_bar_settings_content(),
             tab_bar: self.tab_bar_settings_content(),
+            tab_switcher: None,
             tabs: self.item_settings_content(),
             terminal: self.terminal_settings_content(),
             theme: Box::new(self.theme_settings_content()),
@@ -539,6 +540,13 @@ impl VsCodeSettings {
     fn default_language_settings_content(&self) -> LanguageSettingsContent {
         LanguageSettingsContent {
             allow_rewrap: None,
+            soft_wrap_indent: self.read_enum("editor.wrappingIndent", |s| match s {
+                "none" => Some(SoftWrapIndent::None),
+                "same" => Some(SoftWrapIndent::Same),
+                "indent" => Some(SoftWrapIndent::ExtraOne),
+                "deepIndent" => Some(SoftWrapIndent::ExtraTwo),
+                _ => None,
+            }),
             always_treat_brackets_as_autoclosed: None,
             auto_indent: None,
             auto_indent_on_paste: self.read_bool("editor.formatOnPaste"),
@@ -982,6 +990,7 @@ impl VsCodeSettings {
             active_pane_modifiers: self.active_pane_modifiers(),
             accessible_mode: None,
             text_rendering_mode: None,
+            use_display_p3: None,
             autosave: self.read_enum("files.autoSave", |s| match s {
                 "off" => Some(AutosaveSetting::Off),
                 "afterDelay" => Some(AutosaveSetting::AfterDelay {
@@ -1484,5 +1493,40 @@ mod tests {
             imported_title(r#"{ "window.title": "${activeFolderShort} — literal" }"#),
             Some(" — literal".to_string())
         );
+    }
+
+    fn imported_soft_wrap_indent(content: &str) -> Option<SoftWrapIndent> {
+        VsCodeSettings::from_str(content, VsCodeSettingsSource::VsCode)
+            .unwrap()
+            .settings_content()
+            .project
+            .all_languages
+            .defaults
+            .soft_wrap_indent
+    }
+
+    #[test]
+    fn test_import_wrapping_indent() {
+        assert_eq!(
+            imported_soft_wrap_indent(r#"{ "editor.wrappingIndent": "none" }"#),
+            Some(SoftWrapIndent::None)
+        );
+        assert_eq!(
+            imported_soft_wrap_indent(r#"{ "editor.wrappingIndent": "same" }"#),
+            Some(SoftWrapIndent::Same)
+        );
+        assert_eq!(
+            imported_soft_wrap_indent(r#"{ "editor.wrappingIndent": "indent" }"#),
+            Some(SoftWrapIndent::ExtraOne)
+        );
+        assert_eq!(
+            imported_soft_wrap_indent(r#"{ "editor.wrappingIndent": "deepIndent" }"#),
+            Some(SoftWrapIndent::ExtraTwo)
+        );
+        assert_eq!(
+            imported_soft_wrap_indent(r#"{ "editor.wrappingIndent": "invalid" }"#),
+            None
+        );
+        assert_eq!(imported_soft_wrap_indent("{}"), None);
     }
 }

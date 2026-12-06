@@ -1,5 +1,8 @@
 use std::sync::Arc;
-use std::{fmt::Debug, path::Path};
+use std::{
+    fmt::Debug,
+    path::{Path, PathBuf},
+};
 
 use anyhow::Result;
 use collections::HashMap;
@@ -9,8 +12,8 @@ use thiserror::Error;
 
 use crate::{
     Appearance, AppearanceContent, BUNDLED_ICON_THEME_NAMES, ChevronIcons, DEFAULT_ICON_THEME_NAME,
-    DirectoryIcons, IconDefinition, IconTheme, IconThemeFamilyContent, Theme, ThemeFamily,
-    default_icon_theme,
+    DirectoryIcons, IconDefinition, IconTheme, Theme, ThemeFamily, default_icon_theme,
+    deserialize_icon_theme,
 };
 
 const BUNDLED_ICON_THEME_PATHS: &[&str] = &["icon_themes/symbols/icon_theme.json"];
@@ -63,6 +66,7 @@ struct ThemeRegistryState {
     themes: HashMap<SharedString, Arc<Theme>>,
     bundled_themes: HashMap<SharedString, Arc<Theme>>,
     icon_themes: HashMap<SharedString, Arc<IconTheme>>,
+    loaded_icon_theme: Option<LoadedIconTheme>,
     /// Whether the extensions have been loaded yet.
     extensions_loaded: bool,
 }
@@ -71,6 +75,12 @@ struct ThemeRegistryState {
 pub struct ThemeRegistry {
     state: RwLock<ThemeRegistryState>,
     assets: Box<dyn AssetSource>,
+}
+
+struct LoadedIconTheme {
+    path: PathBuf,
+    icons_root_dir: PathBuf,
+    contents: Vec<u8>,
 }
 
 impl ThemeRegistry {
@@ -108,6 +118,7 @@ impl ThemeRegistry {
                 themes: HashMap::default(),
                 bundled_themes: HashMap::default(),
                 icon_themes: HashMap::default(),
+                loaded_icon_theme: None,
                 extensions_loaded: false,
             }),
             assets,
@@ -135,8 +146,7 @@ impl ThemeRegistry {
             let Some(bytes) = self.assets.load(path)? else {
                 continue;
             };
-            let family: IconThemeFamilyContent = serde_json::from_slice(&bytes)?;
-            self.load_icon_theme(family, Path::new(""))?;
+            self.load_icon_theme(Path::new(path), Path::new(""), bytes.into_owned())?;
         }
         Ok(())
     }
@@ -148,7 +158,9 @@ impl ThemeRegistry {
 
     /// Sets the flag indicating that the extensions have loaded.
     pub fn set_extensions_loaded(&self) {
-        self.state.write().extensions_loaded = true;
+        let mut state = self.state.write();
+        state.extensions_loaded = true;
+        state.loaded_icon_theme = None;
     }
 
     /// Inserts the given theme families into the registry.
@@ -179,6 +191,7 @@ impl ThemeRegistry {
     #[cfg(any(test, feature = "test-support"))]
     pub fn register_test_icon_themes(&self, icon_themes: impl IntoIterator<Item = IconTheme>) {
         let mut state = self.state.write();
+        state.loaded_icon_theme = None;
         for icon_theme in icon_themes {
             state
                 .icon_themes
@@ -285,10 +298,15 @@ impl ThemeRegistry {
 
     /// Removes the icon themes with the given names from the registry.
     pub fn remove_icon_themes(&self, icon_themes_to_remove: &[SharedString]) {
-        self.state
-            .write()
-            .icon_themes
-            .retain(|name, _| !icon_themes_to_remove.contains(name));
+        {
+            let mut state = self.state.write();
+            if !icon_themes_to_remove.is_empty() {
+                state.loaded_icon_theme = None;
+            }
+            state
+                .icon_themes
+                .retain(|name, _| !icon_themes_to_remove.contains(name));
+        }
         if icon_themes_to_remove
             .iter()
             .any(|name| BUNDLED_ICON_THEME_NAMES.contains(&name.as_ref()))
@@ -304,9 +322,25 @@ impl ThemeRegistry {
     /// the relative paths to icons in the theme should be resolved against.
     pub fn load_icon_theme(
         &self,
-        icon_theme_family: IconThemeFamilyContent,
+        path: &Path,
         icons_root_dir: &Path,
+        contents: Vec<u8>,
     ) -> Result<()> {
+        if self
+            .state
+            .read()
+            .loaded_icon_theme
+            .as_ref()
+            .is_some_and(|loaded| {
+                loaded.path == path
+                    && loaded.icons_root_dir == icons_root_dir
+                    && loaded.contents == contents
+            })
+        {
+            return Ok(());
+        }
+
+        let icon_theme_family = deserialize_icon_theme(&contents)?;
         let resolve_icon_path = |path: SharedString| {
             icons_root_dir
                 .join(path.as_ref())
@@ -374,6 +408,11 @@ impl ThemeRegistry {
                 .icon_themes
                 .insert(icon_theme.name.clone(), Arc::new(icon_theme));
         }
+        state.loaded_icon_theme = (!state.extensions_loaded).then(|| LoadedIconTheme {
+            path: path.to_path_buf(),
+            icons_root_dir: icons_root_dir.to_path_buf(),
+            contents,
+        });
 
         Ok(())
     }
@@ -421,6 +460,16 @@ mod tests {
             let icon_theme = registry.get_icon_theme(name).unwrap();
             assert_icon_paths_exist(&registry, &icon_theme);
         }
+    }
+
+    #[test]
+    fn removing_a_bundled_icon_theme_name_reloads_it() {
+        let registry = ThemeRegistry::new(Box::new(assets::Assets));
+        let name = SharedString::from(BUNDLED_ICON_THEME_NAMES[0]);
+
+        registry.remove_icon_themes(std::slice::from_ref(&name));
+
+        assert!(registry.get_icon_theme(&name).is_ok());
     }
 
     fn assert_icon_paths_exist(registry: &ThemeRegistry, icon_theme: &IconTheme) {

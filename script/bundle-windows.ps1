@@ -242,7 +242,7 @@ function CollectFiles {
 }
 
 function BuildInstaller {
-    $issFilePath = "$innoDir\zed.iss"
+    $issFilePath = "$innoDir\wu.iss"
     [xml]$appxManifest = Get-Content -LiteralPath "$innoDir\make_appx\AppxManifest.xml" -Raw
     $appxIdentity = $appxManifest.Package.Identity
     $appxName = $appxIdentity.GetAttribute('Name').Replace("'", "''")

@@ -7,7 +7,10 @@ use worktree::{PathKey, PathSummary};
 pub enum GitStatus {
     Staged,
     Unstaged,
+    /// Restored to `HEAD`, dropping staged and unstaged changes.
     Reverted,
+    /// Working tree restored from the index; staged changes are kept.
+    RevertedUnstaged,
     Unchanged,
 }
 
@@ -135,6 +138,13 @@ impl PendingOps {
     /// an error.
     pub fn last_op_errored(&self) -> bool {
         self.ops.last().is_some_and(PendingOp::error)
+    }
+
+    /// Discarding only unstaged changes says nothing about whether the file is staged.
+    pub fn last_op_keeps_staged_changes(&self) -> bool {
+        self.ops
+            .last()
+            .is_some_and(|op| op.git_status == GitStatus::RevertedUnstaged)
     }
 }
 
