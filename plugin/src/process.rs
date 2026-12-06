@@ -551,7 +551,11 @@ fn stop_and_reap(child: &mut Child) {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::{fs, os::unix::fs::PermissionsExt as _};
+    use std::{fs, os::unix::fs::PermissionsExt as _, sync::Mutex};
+
+    // On Linux a concurrent fork can retain a writable script descriptor
+    // until exec, which makes launching that fixture fail with ETXTBSY.
+    static CHILD_PROCESS_TESTS: Mutex<()> = Mutex::new(());
 
     fn executable(path: &Path, script: &str) {
         fs::write(path, script).unwrap();
@@ -560,6 +564,7 @@ mod tests {
 
     #[test]
     fn selects_the_first_compatible_subversion_client() {
+        let _guard = CHILD_PROCESS_TESTS.lock().expect("process test lock");
         let directory = tempfile::tempdir().unwrap();
         let paths = ["broken", "old", "compatible"].map(|name| directory.path().join(name));
         for (path, script) in paths.iter().zip([
@@ -580,6 +585,7 @@ mod tests {
 
     #[test]
     fn uses_utf8_locales_supported_by_the_host() {
+        let _guard = CHILD_PROCESS_TESTS.lock().expect("process test lock");
         let directory = tempfile::tempdir().unwrap();
         let locale = directory.path().join("locale");
         executable(
@@ -599,6 +605,7 @@ esac
 
     #[test]
     fn terminates_commands_when_either_stream_exceeds_the_limit() {
+        let _guard = CHILD_PROCESS_TESTS.lock().expect("process test lock");
         let directory = tempfile::tempdir().unwrap();
         let client = Client {
             path: directory.path().join("svn"),
@@ -632,6 +639,7 @@ sleep 30
 
     #[test]
     fn accepts_partial_info_xml_when_a_target_disappears() {
+        let _guard = CHILD_PROCESS_TESTS.lock().expect("process test lock");
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
         run_test_svn("svnadmin", root, &["create".into(), "repo".into()]);
