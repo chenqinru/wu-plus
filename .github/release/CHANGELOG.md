@@ -4,13 +4,31 @@ All notable user-facing changes to Wu are listed here, newest first.
 
 ## Unreleased
 
+## 1.8.0.1 - 2026-12-12
+
+- 同步 Wu v1.8.0。新增复制所选文本及其文件位置的命令，修复 Git 面板无法用快捷键丢弃文件改动的问题。
+- 减少智能体对话的重复绘制，修复提示消息遮挡底部面板的问题。
+- 修复 Windows 扩展读取小写 `Path`、安装路径含单引号时注册右键菜单，以及保存文件到 sshfs-win 驱动器的问题。
+- 已缓存的 SSH 远程服务端可直接复用。首次下载在 GitHub API 限流时仍可通过发行校验清单验证文件。
+
+## 1.8.0 - 2026-12-11
+
+- Fix Cmd+Delete not discarding a file diff in the git panel.
+- Reduce redraws in the agent chat.
+- Fix SSH connections failing when GitHub rate-limits.
+- Fix extensions not finding programs on Windows when `PATH` is lowercase.
+- Handle apostrophes in Windows install path.
+- Fix saving files on sshfs-win drives.
+- Add a command to copy selected text with its file path.
+- Fix toasts covering the bottom panel.
+
 ## 1.7.0.1 - 2026-12-06
 
 - 同步 Wu v1.7.0，支持连接正在运行的开发容器，并改进编辑器、Git、终端和智能体对话。
 
 ## 1.7.0 - 2026-12-06
 
-- Notify users on Wu <1.1.17 to manually reinstall once. This migration applies to upstream Wu installations.
+- Notify users on Wu <1.1.17 installed outside the default folder to manually update once. This migration applies to upstream Wu installations.
 - Fix files dragged in from another app being ignored.
 - Fix Claude chat turns looking finished after a steer while the agent is still working.
 - Send Ctrl+S and Ctrl+T to the terminal on Windows and Linux.
