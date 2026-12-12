@@ -180,6 +180,7 @@ pub struct ChatView {
     expanded_errors: HashSet<usize>,
     expanded_questions: HashSet<String>,
     user_markdown: HashMap<usize, Entity<Markdown>>,
+    user_previews: HashMap<usize, Entity<Markdown>>,
     parse_watchers: HashMap<gpui::EntityId, Subscription>,
     selected_options: HashMap<String, Vec<String>>,
     question_pages: HashMap<String, usize>,
@@ -372,6 +373,7 @@ impl ChatView {
             expanded_errors: HashSet::default(),
             expanded_questions: HashSet::default(),
             user_markdown: HashMap::default(),
+            user_previews: HashMap::default(),
             parse_watchers: HashMap::default(),
             selected_options: HashMap::default(),
             question_pages: HashMap::default(),
@@ -1582,7 +1584,7 @@ impl ChatView {
         };
         let content = match row.kind {
             RowKind::User(index) => {
-                let user_text = self.user_markdown(index, cx);
+                let user_text = self.user_text_to_draw(index, cx);
                 let user_style = Self::user_style(self.message_style_for_frame(window, cx));
                 self.render_user_message(index, user_text, user_style, cx)
             }
@@ -1824,21 +1826,47 @@ impl ChatView {
         {
             return Some(markdown.clone());
         }
-        let markdown = cx.new(|cx| {
-            Markdown::new_with_options(
-                text,
-                None,
-                None,
-                MarkdownOptions {
-                    parse_links_only: true,
-                    parse_block_quotes: true,
-                    ..Default::default()
-                },
-                cx,
-            )
-        });
+        let markdown = cx.new(|cx| new_user_markdown(text, cx));
         self.highlight_new_message(index, &markdown, cx);
         self.user_markdown.insert(index, markdown.clone());
+        Some(markdown)
+    }
+
+    fn user_text_to_draw(
+        &mut self,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<Markdown>> {
+        let full_text = self.user_markdown(index, cx);
+        if self.user_message_collapsed(index, cx) {
+            self.user_preview(index, cx)
+        } else {
+            full_text
+        }
+    }
+
+    fn user_message_collapsed(&self, index: usize, cx: &App) -> bool {
+        match self.entries(cx).get(index) {
+            Some(Entry::User { text, .. }) => {
+                is_collapsible_user_text(text) && !self.expanded_users.contains(&index)
+            }
+            _ => false,
+        }
+    }
+
+    fn user_preview(&mut self, index: usize, cx: &mut Context<Self>) -> Option<Entity<Markdown>> {
+        let preview = match self.entries(cx).get(index) {
+            Some(Entry::User { text, .. }) => collapsed_user_text(text).to_string(),
+            _ => return None,
+        };
+        if let Some(markdown) = self.user_previews.get(&index)
+            && markdown.read(cx).source().as_ref() == preview.as_str()
+        {
+            return Some(markdown.clone());
+        }
+        let markdown = cx.new(|cx| new_user_markdown(preview.into(), cx));
+        self.highlight_new_message(index, &markdown, cx);
+        self.user_previews.insert(index, markdown.clone());
         Some(markdown)
     }
 
@@ -1871,9 +1899,7 @@ impl ChatView {
         let attachments = attachments.clone();
         let editable =
             self.subagent.is_none() && self.session.read(cx).editable_message() == Some(index);
-        let line_count = text.lines().count();
-        let collapsible =
-            line_count > USER_COLLAPSED_LINES || text.chars().count() > USER_COLLAPSE_CHARS;
+        let collapsible = is_collapsible_user_text(&text);
         let expanded = self.expanded_users.contains(&index);
         let collapsed = collapsible && !expanded;
         let group: SharedString = format!("agent-user-{index}").into();
@@ -3076,6 +3102,37 @@ fn code_text_style(cx: &App) -> TextStyleRefinement {
         font_style: Some(font.style),
         ..Default::default()
     }
+}
+
+fn new_user_markdown(text: SharedString, cx: &mut Context<Markdown>) -> Markdown {
+    Markdown::new_with_options(
+        text,
+        None,
+        None,
+        MarkdownOptions {
+            parse_links_only: true,
+            parse_block_quotes: true,
+            ..Default::default()
+        },
+        cx,
+    )
+}
+
+fn is_collapsible_user_text(text: &str) -> bool {
+    text.lines().nth(USER_COLLAPSED_LINES).is_some()
+        || text.chars().nth(USER_COLLAPSE_CHARS).is_some()
+}
+
+fn collapsed_user_text(text: &str) -> &str {
+    let lines_end = text
+        .match_indices('\n')
+        .nth(USER_COLLAPSED_LINES - 1)
+        .map_or(text.len(), |(index, _)| index);
+    let text = text.get(..lines_end).unwrap_or(text);
+    text.char_indices()
+        .nth(USER_COLLAPSE_CHARS * 2)
+        .and_then(|(index, _)| text.get(..index))
+        .unwrap_or(text)
 }
 
 fn render_diagram(diagram: Diagram, view: WeakEntity<ChatView>) -> AnyElement {
@@ -5830,5 +5887,68 @@ mod tests {
                 Some(Entry::User { text, .. }) if text.as_ref() == "/nothing-like-this"
             ))
         });
+    }
+
+    #[test]
+    fn collapsed_messages_keep_only_their_first_lines() {
+        let many_lines: String = (0..50).map(|line| format!("line {line}\n")).collect();
+        assert_eq!(
+            collapsed_user_text(&many_lines),
+            "line 0\nline 1\nline 2\nline 3\nline 4"
+        );
+        let one_long_line = "é".repeat(10_000);
+        assert_eq!(
+            collapsed_user_text(&one_long_line).chars().count(),
+            USER_COLLAPSE_CHARS * 2
+        );
+        assert_eq!(collapsed_user_text("short"), "short");
+    }
+
+    #[gpui::test]
+    async fn a_collapsed_message_lays_out_only_its_preview(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            workspace::AppState::test(cx);
+            editor::init(cx);
+        });
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let store = new_store(directory.path(), cx);
+        store.update(cx, |store, _| store.skip_plan_usage());
+        let project = project::Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let session = store.update(cx, |store, cx| {
+            store.create_session(AgentKind::Claude, directory.path().to_path_buf(), cx)
+        });
+        let pasted: String = (0..3000).map(|line| format!("log line {line}\n")).collect();
+        crate::session::tests::feed_user(&session, &pasted, cx);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            ChatView::new(
+                session.clone(),
+                store.clone(),
+                project,
+                WeakEntity::new_invalid(),
+                window,
+                cx,
+            )
+        });
+        cx.simulate_resize(gpui::size(px(900.), px(900.)));
+        cx.run_until_parked();
+        let drawn_source = |cx: &mut VisualTestContext| {
+            view.update(cx, |view, cx| {
+                view.user_text_to_draw(0, cx)
+                    .map(|markdown| markdown.read(cx).source().to_string())
+            })
+            .expect("the message has text to draw")
+        };
+        assert_eq!(drawn_source(cx).lines().count(), USER_COLLAPSED_LINES);
+        assert!(
+            view.read_with(cx, |view, _| view.user_markdown.contains_key(&0)),
+            "search can still reach the whole message while it is collapsed"
+        );
+
+        view.update(cx, |view, cx| {
+            view.expanded_users.insert(0);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(drawn_source(cx), pasted);
     }
 }

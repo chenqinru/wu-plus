@@ -626,29 +626,65 @@ impl AutoUpdater {
                 .context("auto-update not initialized")
         })?;
 
-        set_status(&t!("Fetching remote server release"), cx);
-        let release =
-            Self::get_release_asset(&this, version, "wu-remote-server", os, arch, cx).await?;
+        let platform_dir = remote_servers_dir()
+            .join(release_channel.dev_name())
+            .join(format!("{os}-{arch}"));
+        Self::download_remote_server_release_into(
+            &this,
+            &platform_dir,
+            version,
+            os,
+            arch,
+            set_status,
+            cx,
+        )
+        .await
+    }
 
-        let servers_dir = paths::remote_servers_dir();
-        let channel_dir = servers_dir.join(release_channel.dev_name());
-        let platform_dir = channel_dir.join(format!("{}-{}", os, arch));
-        let version_path = platform_dir.join(format!("{}.gz", release.version));
-        smol::fs::create_dir_all(&platform_dir).await.ok();
+    async fn download_remote_server_release_into(
+        this: &Entity<Self>,
+        platform_dir: &Path,
+        version: Option<Version>,
+        os: &str,
+        arch: &str,
+        set_status: impl Fn(&str, &mut AsyncApp) + Send + 'static,
+        cx: &mut AsyncApp,
+    ) -> Result<PathBuf> {
+        let cached_path = if let Some(version) = version.as_ref().map(WuPlusVersion::from) {
+            let path = platform_dir.join(format!("{version}.gz"));
+            smol::fs::metadata(&path)
+                .await
+                .is_ok_and(|metadata| metadata.is_file())
+                .then_some(path)
+        } else {
+            None
+        };
 
-        let client = this.read_with(cx, |this, _| this.client.http_client());
-
-        if smol::fs::metadata(&version_path).await.is_err() {
-            log::info!(
-                "downloading wu-remote-server {os} {arch} version {}",
-                release.version
-            );
-            set_status(&t!("Downloading remote server"), cx);
-            download_remote_server_binary(&version_path, release, client).await?;
-        }
+        let version_path = if let Some(path) = cached_path {
+            path
+        } else {
+            set_status(&t!("Fetching remote server release"), cx);
+            let release =
+                Self::get_release_asset(this, version, "wu-remote-server", os, arch, cx).await?;
+            let path = platform_dir.join(format!("{}.gz", release.version));
+            if !smol::fs::metadata(&path)
+                .await
+                .is_ok_and(|metadata| metadata.is_file())
+            {
+                smol::fs::create_dir_all(platform_dir).await?;
+                let client = this.read_with(cx, |this, _| this.client.http_client());
+                log::info!(
+                    "downloading wu-remote-server {os} {arch} version {}",
+                    release.version
+                );
+                set_status(&t!("Downloading remote server"), cx);
+                download_remote_server_binary(&path, release, client).await?;
+            }
+            path
+        };
 
         if let Err(error) =
-            cleanup_remote_server_cache(&platform_dir, &version_path, REMOTE_SERVER_CACHE_LIMIT)
+            cleanup_remote_server_cache(platform_dir, &version_path, REMOTE_SERVER_CACHE_LIMIT)
                 .await
         {
             log::warn!(
@@ -947,11 +983,14 @@ impl AutoUpdater {
 }
 
 async fn download_remote_server_binary(
-    target_path: &PathBuf,
+    target_path: &Path,
     release: ReleaseAsset,
     client: Arc<HttpClientWithUrl>,
 ) -> Result<()> {
-    let temp = tempfile::Builder::new().tempfile_in(remote_servers_dir())?;
+    let temp_dir = target_path
+        .parent()
+        .context("remote server download path has no parent")?;
+    let temp = tempfile::Builder::new().tempfile_in(temp_dir)?;
     let mut temp_file = File::create(&temp).await?;
 
     let mut response = client.get(&release.url, Default::default(), true).await?;
@@ -973,7 +1012,7 @@ async fn download_remote_server_binary(
     }
     temp_file.flush().await?;
     verify_digest(hasher, &release.digest, &release.url)?;
-    smol::fs::rename(&temp, &target_path).await?;
+    smol::fs::rename(&temp, target_path).await?;
 
     Ok(())
 }
@@ -1530,6 +1569,92 @@ mod tests {
         assert!(arguments.is_empty());
         assert_eq!(path.as_ref(), Some(&destination));
         assert_eq!(std::fs::read_to_string(destination).unwrap(), payload);
+    }
+
+    #[gpui::test]
+    async fn test_remote_server_download_verifies_digest_and_reuses_cache(cx: &mut TestAppContext) {
+        cx.background_executor.allow_parking();
+        let version = Version::parse("1.8.0+stable.wu-plus.1.123").expect("valid build version");
+        let payload = "<remote server>";
+        let corrupted_download = Arc::new(AtomicBool::new(true));
+        let requested_paths = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let auto_updater = cx.update(|cx| {
+            settings::init(cx);
+            release_channel::init_test(version.clone(), ReleaseChannel::Stable, cx);
+            let requested_paths = requested_paths.clone();
+            let corrupted_download = corrupted_download.clone();
+            let client = Client::new(FakeHttpClient::create(move |request| {
+                let path = request.uri().path().to_owned();
+                requested_paths.lock().push(path.clone());
+                let corrupt = corrupted_download.load(atomic::Ordering::Relaxed);
+                async move {
+                    let response = Response::builder();
+                    let response = match path.as_str() {
+                        "/repos/chenqinru/wu-plus/releases/tags/wu-plus-v1.8.0.1" => response
+                            .status(StatusCode::TOO_MANY_REQUESTS)
+                            .body("API rate limit exceeded".into()),
+                        "/chenqinru/wu-plus/releases/download/wu-plus-v1.8.0.1/SHA256SUMS" => {
+                            let digest = Sha256::digest(payload.as_bytes());
+                            response.body(format!("{digest:x}  wu-remote-server-linux-x86_64.gz\n").into())
+                        }
+                        "/chenqinru/wu-plus/releases/download/wu-plus-v1.8.0.1/wu-remote-server-linux-x86_64.gz" => {
+                            response.body(if corrupt { "corrupted" } else { payload }.into())
+                        }
+                        _ => anyhow::bail!("unexpected request to {path}"),
+                    }?;
+                    Ok(response)
+                }
+            }));
+            cx.new(|cx| AutoUpdater::new(WuPlusVersion::from(&version), client, cx))
+        });
+
+        let temporary = tempdir().expect("could not create a temporary directory");
+        let platform_dir = temporary.path().join("linux-x86_64");
+        let cached_path = platform_dir.join("1.8.0.1.gz");
+        let download = async |cx: &mut AsyncApp| {
+            AutoUpdater::download_remote_server_release_into(
+                &auto_updater,
+                &platform_dir,
+                Some(version.clone()),
+                "linux",
+                "x86_64",
+                |_, _| {},
+                cx,
+            )
+            .await
+        };
+
+        let error = download(&mut cx.to_async())
+            .await
+            .expect_err("the corrupt binary should be rejected");
+        assert!(format!("{error:#}").contains("failed SHA-256 verification"));
+        assert!(!cached_path.exists());
+
+        corrupted_download.store(false, atomic::Ordering::Relaxed);
+        requested_paths.lock().clear();
+        let downloaded = download(&mut cx.to_async())
+            .await
+            .expect("download should succeed using the release checksums");
+        assert_eq!(downloaded, cached_path);
+        assert_eq!(
+            std::fs::read_to_string(&cached_path).expect("cached binary should be readable"),
+            payload,
+        );
+        assert_eq!(
+            *requested_paths.lock(),
+            [
+                "/repos/chenqinru/wu-plus/releases/tags/wu-plus-v1.8.0.1",
+                "/chenqinru/wu-plus/releases/download/wu-plus-v1.8.0.1/SHA256SUMS",
+                "/chenqinru/wu-plus/releases/download/wu-plus-v1.8.0.1/wu-remote-server-linux-x86_64.gz",
+            ]
+        );
+
+        requested_paths.lock().clear();
+        assert_eq!(
+            download(&mut cx.to_async()).await.expect("cache hit"),
+            cached_path,
+        );
+        assert!(requested_paths.lock().is_empty());
     }
 
     #[gpui::test]
