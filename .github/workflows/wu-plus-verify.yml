@@ -147,7 +147,16 @@ jobs:
           else
             cmake --version
             pkg-config --version
-            brew install subversion
+            macports_version=2.12.7
+            macports_package="MacPorts-$macports_version-15-Sequoia.pkg"
+            installer="$RUNNER_TEMP/$macports_package"
+            curl --fail --silent --show-error --location --retry 3 \
+              --output "$installer" \
+              "https://github.com/macports/macports-base/releases/download/v$macports_version/$macports_package"
+            printf '%s  %s\n' '87b2e87ed7adc4aca947b42eb7ff991614cc0edfccb486237f2bbc75f28aae63' "$installer" | shasum -a 256 -c -
+            sudo installer -pkg "$installer" -target /
+            sudo /opt/local/bin/port -N -b install subversion
+            printf '%s\n' /opt/local/bin >> "$GITHUB_PATH"
           fi
       - name: Cache Rust build dependencies
         if: inputs.rust_cache
