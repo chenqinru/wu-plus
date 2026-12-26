@@ -1,9 +1,14 @@
 use super::*;
 use futures::future::WeakShared;
 use gpui::{
-    DefiniteLength, ListAlignment, ListOffset, ListState, ScrollStrategy, SharedString, list,
+    DefiniteLength, ListAlignment, ListOffset, ListState, ScrollStrategy, SharedString,
+    UniformListScrollHandle, list, uniform_list,
 };
-use std::{collections::VecDeque, path::Path};
+use std::{
+    collections::VecDeque,
+    ops::{Range, RangeInclusive},
+    path::Path,
+};
 use ui::{
     ColumnWidthConfig, CommonAnimationExt as _, ContextMenu, HighlightedLabel,
     RedistributableColumnsState, Table, TableInteractionState, TableResizeBehavior,
@@ -273,6 +278,62 @@ impl Requests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    async fn svn_log_range_keeps_files_with_their_revision(cx: &mut gpui::TestAppContext) {
+        let app_state = cx.update(workspace::AppState::test);
+        let project = project::Project::test(app_state.fs.clone(), [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let log = cx.new_window_entity(|window, cx| {
+            let mut log = LogView::new(
+                WeakEntity::new_invalid(),
+                PathBuf::new(),
+                ".".into(),
+                "test".into(),
+                window,
+                cx,
+            );
+            log.history.entries = [12, 10, 5, 3]
+                .into_iter()
+                .map(|revision| Revision {
+                    revision,
+                    author: "Author".into(),
+                    date: String::new(),
+                    message: format!("Change {revision}"),
+                    paths: vec![ChangedPath {
+                        path: "/project/file.txt".into(),
+                        kind: "file".into(),
+                        action: "M".into(),
+                    }],
+                })
+                .collect();
+            log
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_item_to_active_pane(Box::new(log.clone()), None, true, window, cx);
+        });
+        log.update_in(cx, |log, window, cx| {
+            log.focus.focus(window, cx);
+            log.select_row(2, false, window, cx);
+            log.select_row_with_range(0, true, false, window, cx);
+            assert_eq!(log.selected_rows(), Some(0..=2));
+            assert_eq!(
+                log.commit_range_rows
+                    .iter()
+                    .filter_map(|row| row.path.map(|_| row.revision))
+                    .collect::<Vec<_>>(),
+                vec![12, 10, 5],
+            );
+        });
+        cx.simulate_keystrokes("shift-down");
+        log.read_with(cx, |log, _| assert_eq!(log.selected_rows(), Some(1..=2)));
+        log.update_in(cx, |log, window, cx| {
+            log.select_row(1, false, window, cx);
+            assert_eq!(log.selected_rows(), Some(1..=1));
+            assert!(log.commit_range_rows.is_empty());
+        });
+    }
 
     #[gpui::test]
     async fn retrying_failed_history_starts_a_provider_connection(cx: &mut gpui::TestAppContext) {
@@ -1501,6 +1562,8 @@ struct LogView {
     focus: FocusHandle,
     nav_history: Option<ItemNavHistory>,
     history: History,
+    selection_anchor: Option<u64>,
+    commit_range_rows: Vec<HistoryRow>,
     search: Entity<Editor>,
     query: String,
     matches: Vec<usize>,
@@ -1509,6 +1572,7 @@ struct LogView {
     table: Entity<TableInteractionState>,
     columns: Entity<RedistributableColumnsState>,
     details_scroll: ScrollHandle,
+    range_scroll: UniformListScrollHandle,
     tree_view: bool,
     collapsed_paths: BTreeSet<String>,
     stats: VecDeque<(u64, Option<DiffStat>)>,
@@ -1567,6 +1631,8 @@ impl LogView {
             focus: cx.focus_handle(),
             nav_history: None,
             history: History::default(),
+            selection_anchor: None,
+            commit_range_rows: Vec::new(),
             search,
             query: String::new(),
             matches: Vec::new(),
@@ -1575,6 +1641,7 @@ impl LogView {
             table,
             columns,
             details_scroll: ScrollHandle::new(),
+            range_scroll: UniformListScrollHandle::new(),
             tree_view: true,
             collapsed_paths: BTreeSet::new(),
             stats: VecDeque::new(),
@@ -1613,11 +1680,22 @@ impl LogView {
         let panel = self.panel.clone();
         self.history.loading = Some(cx.spawn_in(window, async move |this, cx| {
             let result = fetch.load(&panel, |_| interactive, cx).await;
-            this.update_in(cx, |this, _, cx| {
+            this.update_in(cx, |this, window, cx| {
                 this.history.loading = None;
                 match result {
                     Ok(page) => {
                         this.history.receive(page, append);
+                        if !append {
+                            this.selection_anchor = this.selection_anchor.filter(|revision| {
+                                this.history.selected.is_some()
+                                    && this.revision_row(*revision).is_some()
+                            });
+                            this.rebuild_commit_range();
+                            if this.commit_range_rows.is_empty() && this.history.selected.is_some()
+                            {
+                                this.load_stats(window, cx);
+                            }
+                        }
                         this.update_matches();
                     }
                     Err(error) if error.kind == "cancelled" => {}
@@ -1665,10 +1743,44 @@ impl LogView {
 
     fn selected_row(&self) -> Option<usize> {
         let selected = self.history.selected?;
+        self.revision_row(selected)
+    }
+
+    fn revision_row(&self, revision: u64) -> Option<usize> {
         self.history
             .entries
-            .binary_search_by(|entry| selected.cmp(&entry.revision))
+            .binary_search_by(|entry| revision.cmp(&entry.revision))
             .ok()
+    }
+
+    fn selected_rows(&self) -> Option<RangeInclusive<usize>> {
+        let end = self.selected_row()?;
+        let anchor = self
+            .selection_anchor
+            .and_then(|revision| self.revision_row(revision))
+            .unwrap_or(end);
+        Some(anchor.min(end)..=anchor.max(end))
+    }
+
+    fn rebuild_commit_range(&mut self) {
+        self.commit_range_rows.clear();
+        if let Some(entries) = self
+            .selected_rows()
+            .filter(|rows| rows.start() != rows.end())
+            .and_then(|rows| self.history.entries.get(rows))
+        {
+            for entry in entries {
+                self.commit_range_rows.push(HistoryRow {
+                    revision: entry.revision,
+                    path: None,
+                });
+                self.commit_range_rows
+                    .extend((0..entry.paths.len()).map(|path| HistoryRow {
+                        revision: entry.revision,
+                        path: Some(path),
+                    }));
+            }
+        }
     }
 
     fn select_row(
@@ -1678,15 +1790,36 @@ impl LogView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.select_row_with_range(index, false, scroll, window, cx);
+    }
+
+    fn select_row_with_range(
+        &mut self,
+        index: usize,
+        extend: bool,
+        scroll: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(entry) = self.history.entries.get(index) else {
             return;
         };
-        if self.history.selected != Some(entry.revision) {
+        let anchor = extend
+            .then(|| self.selection_anchor.or(self.history.selected))
+            .flatten();
+        if self.history.selected != Some(entry.revision) || anchor != self.selection_anchor {
             self.history.selected = Some(entry.revision);
+            self.selection_anchor = anchor;
+            self.rebuild_commit_range();
+            self.range_scroll.scroll_to_item(0, ScrollStrategy::Top);
             self.collapsed_paths.clear();
             self.details_scroll.set_offset(gpui::point(px(0.), px(0.)));
         }
-        self.load_stats(window, cx);
+        if self.commit_range_rows.is_empty() {
+            self.load_stats(window, cx);
+        } else {
+            self.cancel_stats();
+        }
         if scroll {
             self.table
                 .read(cx)
@@ -1732,6 +1865,8 @@ impl LogView {
 
     fn close_details(&mut self, cx: &mut Context<Self>) {
         self.history.selected = None;
+        self.selection_anchor = None;
+        self.commit_range_rows.clear();
         self.cancel_stats();
         cx.notify();
     }
@@ -1800,7 +1935,9 @@ impl LogView {
     }
 
     fn open_selected_revision(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(revision) = self.history.selected {
+        if self.commit_range_rows.is_empty()
+            && let Some(revision) = self.history.selected
+        {
             self.open_commit(revision, None, window, cx);
         }
     }
@@ -1885,11 +2022,88 @@ impl LogView {
                     ("end" | "up", None) | ("end", Some(_)) => last,
                     _ => 0,
                 };
-                self.select_row(index, true, window, cx);
+                self.select_row_with_range(
+                    index,
+                    event.keystroke.modifiers.shift,
+                    true,
+                    window,
+                    cx,
+                );
             }
             _ => return,
         }
         cx.stop_propagation();
+    }
+
+    fn commit_range_details(
+        &self,
+        count: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        v_flex()
+            .min_w_0()
+            .size_full()
+            .border_l_1()
+            .border_color(cx.theme().colors().border_variant)
+            .child(git_ui::git_graph::commit_range_header(
+                count,
+                cx.listener(|this, _, _, cx| {
+                    this.close_details(cx);
+                }),
+            ))
+            .child(ui::Divider::horizontal())
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        uniform_list(
+                            "svn-log-commit-range-files",
+                            self.commit_range_rows.len(),
+                            cx.processor(Self::commit_range_file_rows),
+                        )
+                        .size_full()
+                        .track_scroll(&self.range_scroll),
+                    )
+                    .vertical_scrollbar_for(&self.range_scroll, window, cx),
+            )
+            .into_any_element()
+    }
+
+    fn commit_range_file_rows(
+        &mut self,
+        rows: Range<usize>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        rows.filter_map(|index| {
+            let row = self.commit_range_rows.get(index)?;
+            let revision = row.revision;
+            let entry = self.history.entries.get(self.revision_row(revision)?)?;
+            Some(if let Some(path) = row.path {
+                self.changed_path_row(entry.paths.get(path)?, 1, true, revision, cx)
+            } else {
+                ui::ListItem::new(("svn-log-range-revision", index))
+                    .spacing(ui::ListItemSpacing::Sparse)
+                    .child(
+                        Label::new(format!("r{revision}"))
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    )
+                    .child(
+                        Label::new(entry.message.lines().next().unwrap_or_default().to_owned())
+                            .size(LabelSize::Small)
+                            .truncate(),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_commit(revision, None, window, cx);
+                    }))
+                    .into_any_element()
+            })
+        })
+        .collect()
     }
 
     fn details(&self, entry: &Revision, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -2170,7 +2384,7 @@ impl LogView {
         let path = change.path.clone();
         let action = change.action.clone();
         let openable = !directory && matches!(action.as_str(), "A" | "D" | "M" | "R");
-        let row = ui::ListItem::new(format!("svn-log-change-{path}"))
+        let row = ui::ListItem::new(format!("svn-log-change-{revision}-{path}"))
             .spacing(ui::ListItemSpacing::Sparse)
             .indent_level(depth)
             .indent_step_size(px(20.))
@@ -2208,7 +2422,7 @@ impl LogView {
                 }))
             });
         let log = cx.weak_entity();
-        right_click_menu(format!("svn-log-change-menu-{path}"))
+        right_click_menu(format!("svn-log-change-menu-{revision}-{path}"))
             .menu(move |window, cx| {
                 let copy_path = path.clone();
                 let path = path.clone();
@@ -2480,6 +2694,8 @@ impl Render for LogView {
         let scale = window.scale_factor();
         let row_height = (row_height * scale).round() / scale;
         let selected_row = self.selected_row();
+        let selected_rows = self.selected_rows();
+        let selected_count = selected_rows.clone().map_or(0, |rows| rows.count());
         let log = cx.weak_entity();
         let table = Table::new(4)
             .interactable(&self.table)
@@ -2493,7 +2709,9 @@ impl Render for LogView {
                     .collect(),
             )
             .map_row(move |(index, row), _, _| {
-                let active = selected_row == Some(index);
+                let active = selected_rows
+                    .as_ref()
+                    .is_some_and(|rows| rows.contains(&index));
                 let log = log.clone();
                 let menu_log = log.clone();
                 let row = row
@@ -2506,8 +2724,9 @@ impl Render for LogView {
                     .on_click(move |event, window, cx| {
                         log.update(cx, |log, cx| {
                             log.focus.focus(window, cx);
-                            log.select_row(index, false, window, cx);
-                            if event.click_count() > 1 {
+                            let extend = event.modifiers().shift;
+                            log.select_row_with_range(index, extend, false, window, cx);
+                            if event.click_count() > 1 && !extend {
                                 log.open_selected_revision(window, cx);
                             }
                         })
@@ -2540,12 +2759,17 @@ impl Render for LogView {
                 cx.processor(Self::table_rows),
             );
         let detail = selected_row.map(|index| {
+            let details = if selected_count > 1 {
+                self.commit_range_details(selected_count, window, cx)
+            } else {
+                self.details(&self.history.entries[index], window, cx)
+            };
             div()
                 .w(rems(20.))
                 .max_w(gpui::relative(0.45))
                 .h_full()
                 .flex_none()
-                .child(self.details(&self.history.entries[index], window, cx))
+                .child(details)
         });
         v_flex()
             .size_full()

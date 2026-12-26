@@ -12,7 +12,7 @@ use git::{
     BuildCommitPermalinkParams, GitHostingProviderRegistry, GitRemote, Oid, ParsedGitRemote,
     parse_git_remote_url,
     repository::{InitialGraphCommitData, LogOrder, LogSource, RepoPath, SearchCommitArgs},
-    status::{FileStatus, StatusCode, TrackedStatus},
+    status::{DiffTreeType, FileStatus, StatusCode, TrackedStatus, TreeDiffStatus},
 };
 use gpui::{
     Action, Anchor, AnyElement, App, Bounds, ClickEvent, ClipboardItem, DefiniteLength,
@@ -39,7 +39,7 @@ use settings::{GitGraphDateFormat, Settings as _};
 use smallvec::{SmallVec, smallvec};
 use std::{
     cell::Cell,
-    ops::Range,
+    ops::{Range, RangeInclusive},
     rc::Rc,
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
@@ -215,28 +215,29 @@ struct ChangedFileEntry {
 }
 
 impl ChangedFileEntry {
-    fn from_commit_file(file: &CommitFile, _cx: &App) -> Self {
-        let file_name: SharedString = file
-            .path
+    fn from_commit_file(file: &CommitFile) -> Self {
+        let status = match (&file.old_text, &file.new_text) {
+            (None, Some(_)) => StatusCode::Added,
+            (Some(_), None) => StatusCode::Deleted,
+            _ => StatusCode::Modified,
+        };
+        Self::from_path(file.path.clone(), status)
+    }
+
+    fn from_path(path: RepoPath, status: StatusCode) -> Self {
+        let file_name: SharedString = path
             .file_name()
             .map(|n| n.to_string())
             .unwrap_or_default()
             .into();
-        let dir_path: SharedString = file
-            .path
+        let dir_path: SharedString = path
             .parent()
             .map(|p| p.as_unix_str().to_string())
             .unwrap_or_default()
             .into();
 
-        let status_code = match (&file.old_text, &file.new_text) {
-            (None, Some(_)) => StatusCode::Added,
-            (Some(_), None) => StatusCode::Deleted,
-            _ => StatusCode::Modified,
-        };
-
         let status = FileStatus::Tracked(TrackedStatus {
-            index_status: status_code,
+            index_status: status,
             worktree_status: StatusCode::Unmodified,
         });
 
@@ -244,7 +245,7 @@ impl ChangedFileEntry {
             status,
             file_name,
             dir_path,
-            repo_path: file.path.clone(),
+            repo_path: path,
         }
     }
 
@@ -1516,6 +1517,30 @@ struct DetailPanelCommitMessage {
     scroll_handle: ScrollHandle,
 }
 
+enum CommitRangeRow {
+    Commit(Oid),
+    File(SharedString, ChangedFileEntry),
+    Status(SharedString, Option<SharedString>),
+}
+
+pub fn commit_range_header(
+    count: usize,
+    close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    h_flex()
+        .w_full()
+        .flex_none()
+        .justify_between()
+        .p_2()
+        .child(Label::new(t!("{count} Commits", count = count)))
+        .child(
+            IconButton::new("close-commit-range", IconName::Close)
+                .icon_size(IconSize::Small)
+                .tooltip(Tooltip::text(t!("Close")))
+                .on_click(close),
+        )
+}
+
 pub struct GitGraph {
     focus_handle: FocusHandle,
     search_state: SearchState,
@@ -1529,6 +1554,8 @@ pub struct GitGraph {
     /// hidden regardless of whether the table is resizable. `true` means the column is hidden.
     column_visibility: TableRow<bool>,
     selected_entry_idx: Option<usize>,
+    selection_anchor: Option<usize>,
+    commit_range_rows: Vec<CommitRangeRow>,
     hovered_entry_idx: Option<usize>,
     graph_canvas_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     log_source: LogSource,
@@ -1549,6 +1576,9 @@ pub struct GitGraph {
 
 impl GitGraph {
     fn invalidate_state(&mut self, cx: &mut Context<Self>) {
+        if self.selection_anchor.is_some() {
+            self.clear_commit_selection();
+        }
         self.graph_data.clear();
         self.search_state.matches.clear();
         self.search_state.selected_index = None;
@@ -1783,6 +1813,8 @@ impl GitGraph {
             column_widths,
             column_visibility,
             selected_entry_idx: None,
+            selection_anchor: None,
+            commit_range_rows: Vec::new(),
             hovered_entry_idx: None,
             graph_canvas_bounds: Rc::new(Cell::new(None)),
             selected_commit_diff: None,
@@ -2005,6 +2037,7 @@ impl GitGraph {
         cx: &mut Context<Self>,
     ) -> Vec<Vec<AnyElement>> {
         let repository = self.get_repository(cx);
+        let selection = self.selected_rows();
 
         let head_branch_name: Option<SharedString> = repository.as_ref().and_then(|repo| {
             repo.read(cx)
@@ -2072,7 +2105,7 @@ impl GitGraph {
                     .copied()
                     .unwrap_or_else(|| accent_colors.0.first().copied().unwrap_or_default());
 
-                let is_selected = self.selected_entry_idx == Some(idx);
+                let is_selected = selection.as_ref().is_some_and(|rows| rows.contains(&idx));
                 let is_matched = self.search_state.matches.contains(&commit.data.sha);
                 let column_label = |label: SharedString| {
                     Label::new(label)
@@ -2153,11 +2186,20 @@ impl GitGraph {
             .collect()
     }
 
-    fn cancel(&mut self, _: &Cancel, _window: &mut Window, cx: &mut Context<Self>) {
+    fn clear_commit_selection(&mut self) {
         self.selected_entry_idx = None;
+        self.selection_anchor = None;
+        self.commit_range_rows.clear();
         self.selected_commit_diff = None;
         self.selected_commit_diff_stats = None;
+        self._commit_diff_task = None;
+        self.selected_commit_message = None;
+        self._selected_commit_message_task = None;
         self.changed_files_expanded_dirs.clear();
+    }
+
+    fn cancel(&mut self, _: &Cancel, _window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_commit_selection();
         cx.emit(ItemEvent::Edit);
         cx.notify();
     }
@@ -2349,7 +2391,23 @@ impl GitGraph {
         scroll_strategy: ScrollStrategy,
         cx: &mut Context<Self>,
     ) {
-        if self.selected_entry_idx == Some(idx) || idx >= self.graph_data.commits.len() {
+        self.select_entry_with_range(idx, false, scroll_strategy, cx);
+    }
+
+    fn selected_rows(&self) -> Option<RangeInclusive<usize>> {
+        let end = self.selected_entry_idx?;
+        let anchor = self.selection_anchor.unwrap_or(end);
+        Some(anchor.min(end)..=anchor.max(end))
+    }
+
+    fn select_entry_with_range(
+        &mut self,
+        idx: usize,
+        extend: bool,
+        scroll_strategy: ScrollStrategy,
+        cx: &mut Context<Self>,
+    ) {
+        if idx >= self.graph_data.commits.len() {
             debug_assert!(
                 idx < self.graph_data.commits.len(),
                 "attempted to select out of bounds index: {idx}, commits.len: {}",
@@ -2357,10 +2415,19 @@ impl GitGraph {
             );
             return;
         }
+        let anchor = extend
+            .then(|| self.selection_anchor.or(self.selected_entry_idx))
+            .flatten();
+        if self.selected_entry_idx == Some(idx) && self.selection_anchor == anchor {
+            return;
+        }
 
         self.selected_entry_idx = Some(idx);
+        self.selection_anchor = anchor;
+        self.commit_range_rows.clear();
         self.selected_commit_diff = None;
         self.selected_commit_diff_stats = None;
+        self._commit_diff_task = None;
         self.changed_files_expanded_dirs.clear();
         self.changed_files_scroll_handle
             .scroll_to_item(0, ScrollStrategy::Top);
@@ -2376,6 +2443,18 @@ impl GitGraph {
         let Some(repository) = self.get_repository(cx) else {
             return;
         };
+
+        if let Some(rows) = self
+            .selected_rows()
+            .filter(|rows| rows.start() != rows.end())
+        {
+            self.selected_commit_message = None;
+            self._selected_commit_message_task = None;
+            self.load_commit_range(rows, repository, cx);
+            cx.emit(ItemEvent::Edit);
+            cx.notify();
+            return;
+        }
 
         let commit_message_handle = commit.data.sha;
         let diff_handle = commit.data.sha.to_string();
@@ -2399,6 +2478,100 @@ impl GitGraph {
 
         cx.emit(ItemEvent::Edit);
         cx.notify();
+    }
+
+    fn load_commit_range(
+        &mut self,
+        rows: RangeInclusive<usize>,
+        repository: Entity<Repository>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(commits) = self.graph_data.commits.get(rows) else {
+            return;
+        };
+        let commits = commits.to_vec();
+        self._commit_diff_task = Some(cx.spawn(async move |this, cx| {
+            for commit in commits {
+                let sha = commit.data.sha;
+                let files = if let Some(parent) = commit.data.parents.first() {
+                    repository
+                        .update(cx, |repo, cx| {
+                            repo.diff_tree(
+                                DiffTreeType::Since {
+                                    base: parent.to_string().into(),
+                                    head: sha.to_string().into(),
+                                },
+                                cx,
+                            )
+                        })
+                        .await
+                        .map_err(anyhow::Error::from)
+                        .flatten()
+                        .map(|tree| {
+                            let mut files = tree.entries.into_iter().collect::<Vec<_>>();
+                            files.sort_by(|a, b| a.0.cmp(&b.0));
+                            files
+                                .into_iter()
+                                .map(|(path, status)| {
+                                    let status = match status {
+                                        TreeDiffStatus::Added => StatusCode::Added,
+                                        TreeDiffStatus::Deleted { .. } => StatusCode::Deleted,
+                                        TreeDiffStatus::Modified { .. } => StatusCode::Modified,
+                                    };
+                                    ChangedFileEntry::from_path(path, status)
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                } else {
+                    repository
+                        .update(cx, |repo, cx| {
+                            repo.load_commit_diff(sha.to_string(), false, cx)
+                        })
+                        .await
+                        .and_then(|diff| {
+                            if diff.is_shallow_boundary {
+                                anyhow::bail!("{}", t!("Couldn't load the changed files"));
+                            }
+                            Ok(diff
+                                .files
+                                .iter()
+                                .map(ChangedFileEntry::from_commit_file)
+                                .collect())
+                        })
+                };
+                if this
+                    .update(cx, |this, cx| {
+                        this.commit_range_rows.push(CommitRangeRow::Commit(sha));
+                        match files {
+                            Ok(files) if files.is_empty() => this
+                                .commit_range_rows
+                                .push(CommitRangeRow::Status(t!("No changed files"), None)),
+                            Ok(files) => {
+                                let sha: SharedString = sha.to_string().into();
+                                this.commit_range_rows.extend(
+                                    files
+                                        .into_iter()
+                                        .map(|file| CommitRangeRow::File(sha.clone(), file)),
+                                );
+                            }
+                            Err(error) => this.commit_range_rows.push(CommitRangeRow::Status(
+                                t!("Couldn't load the changed files"),
+                                Some(error.to_string().into()),
+                            )),
+                        }
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            this.update(cx, |this, cx| {
+                this._commit_diff_task = None;
+                cx.notify();
+            })
+            .log_err();
+        }));
     }
 
     fn load_selected_commit_message(
@@ -2548,11 +2721,14 @@ impl GitGraph {
     }
 
     fn open_selected_commit_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(selected_entry_index) = self.selected_entry_idx else {
+        let Some(rows) = self
+            .selected_rows()
+            .filter(|rows| rows.start() == rows.end())
+        else {
             return;
         };
 
-        self.open_commit_view(selected_entry_index, window, cx);
+        self.open_commit_view(*rows.start(), window, cx);
     }
 
     fn open_commit_view(
@@ -2923,11 +3099,131 @@ impl GitGraph {
             .into_any_element()
     }
 
+    fn render_commit_range_panel(
+        &self,
+        count: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        v_flex()
+            .min_w(px(300.))
+            .h_full()
+            .bg(cx.theme().colors().editor_background)
+            .flex_basis(DefiniteLength::Fraction(
+                self.commit_details_split_state.read(cx).right_ratio(),
+            ))
+            .child(commit_range_header(
+                count,
+                cx.listener(|this, _, window, cx| {
+                    this.cancel(&Cancel, window, cx);
+                }),
+            ))
+            .child(Divider::horizontal())
+            .when(self._commit_diff_task.is_some(), |panel| {
+                panel.child(Label::new(t!("Loading…")).color(Color::Muted).mx_2())
+            })
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        uniform_list(
+                            "git-commit-range-files",
+                            self.commit_range_rows.len(),
+                            cx.processor(Self::render_commit_range_rows),
+                        )
+                        .size_full()
+                        .track_scroll(&self.changed_files_scroll_handle),
+                    )
+                    .vertical_scrollbar_for(&self.changed_files_scroll_handle, window, cx),
+            )
+            .into_any_element()
+    }
+
+    fn render_commit_range_rows(
+        &mut self,
+        rows: Range<usize>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let Some(repository) = self.get_repository(cx) else {
+            return Vec::new();
+        };
+        rows.filter_map(|index| {
+            Some(match self.commit_range_rows.get(index)? {
+                CommitRangeRow::Commit(sha) => {
+                    let sha = *sha;
+                    let subject = repository.update(cx, |repository, cx| {
+                        match repository.fetch_commit_data(sha, false, cx) {
+                            CommitDataState::Loaded(commit) => commit.subject.clone(),
+                            CommitDataState::Loading(_) => t!("Loading…"),
+                        }
+                    });
+                    ListItem::new(("git-range-commit", index))
+                        .spacing(ListItemSpacing::Sparse)
+                        .child(
+                            Label::new(sha.display_short().to_string())
+                                .size(LabelSize::Small)
+                                .color(Color::Muted),
+                        )
+                        .child(Label::new(subject).size(LabelSize::Small).truncate())
+                        .on_click({
+                            let repository = repository.downgrade();
+                            let workspace = self.workspace.clone();
+                            move |_, window, cx| {
+                                CommitView::open(
+                                    sha.to_string(),
+                                    repository.clone(),
+                                    workspace.clone(),
+                                    None,
+                                    None,
+                                    window,
+                                    cx,
+                                );
+                            }
+                        })
+                        .into_any_element()
+                }
+                CommitRangeRow::File(sha, file) => file.render(
+                    index,
+                    1,
+                    (!file.dir_path.is_empty()).then(|| file.dir_path.clone()),
+                    sha.clone(),
+                    repository.downgrade(),
+                    self.workspace.clone(),
+                    cx,
+                ),
+                CommitRangeRow::Status(message, error) => {
+                    ListItem::new(("git-range-status", index))
+                        .spacing(ListItemSpacing::Sparse)
+                        .indent_level(1)
+                        .child(
+                            Label::new(message.clone())
+                                .size(LabelSize::Small)
+                                .color(Color::Muted),
+                        )
+                        .when_some(error.clone(), |row, error| {
+                            row.tooltip(Tooltip::text(error))
+                        })
+                        .into_any_element()
+                }
+            })
+        })
+        .collect()
+    }
+
     fn render_commit_detail_panel(
         &self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        if let Some(rows) = self
+            .selected_rows()
+            .filter(|rows| rows.start() != rows.end())
+        {
+            return self.render_commit_range_panel(rows.count(), window, cx);
+        }
         let Some(selected_idx) = self.selected_entry_idx else {
             return Empty.into_any_element();
         };
@@ -3019,7 +3315,7 @@ impl GitGraph {
                 }
                 files
                     .into_iter()
-                    .map(|file| ChangedFileEntry::from_commit_file(file, cx))
+                    .map(ChangedFileEntry::from_commit_file)
                     .collect()
             })
             .unwrap_or_default();
@@ -3070,15 +3366,8 @@ impl GitGraph {
                         div().absolute().top_2().right_2().child(
                             IconButton::new("close-detail", IconName::Close)
                                 .icon_size(IconSize::Small)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.selected_entry_idx = None;
-                                    this.selected_commit_diff = None;
-                                    this.selected_commit_diff_stats = None;
-                                    this.selected_commit_message = None;
-                                    this._selected_commit_message_task = None;
-                                    this.changed_files_expanded_dirs.clear();
-                                    this._commit_diff_task = None;
-                                    cx.notify();
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.cancel(&Cancel, window, cx);
                                 })),
                         ),
                     )
@@ -3437,7 +3726,7 @@ impl GitGraph {
             .collect();
 
         let hovered_entry_idx = self.hovered_entry_idx;
-        let selected_entry_idx = self.selected_entry_idx;
+        let selected_rows = self.selected_rows();
         let context_menu_target_index = self
             .context_menu
             .as_ref()
@@ -3463,7 +3752,9 @@ impl GitGraph {
                     for visible_row_idx in 0..rows.len() {
                         let absolute_row_idx = first_visible_row + visible_row_idx;
                         let is_hovered = hovered_entry_idx == Some(absolute_row_idx);
-                        let is_selected = selected_entry_idx == Some(absolute_row_idx);
+                        let is_selected = selected_rows
+                            .as_ref()
+                            .is_some_and(|rows| rows.contains(&absolute_row_idx));
                         let is_context_menu_target =
                             context_menu_target_index == Some(absolute_row_idx);
 
@@ -3574,13 +3865,12 @@ impl GitGraph {
             return;
         }
 
-        if let Some(focus_handle) = focus_handle {
-            focus_handle.focus(window, cx);
-        }
+        focus_handle.unwrap_or(&self.focus_handle).focus(window, cx);
 
-        self.select_entry(entry_idx, scroll_strategy, cx);
+        let extend = event.modifiers().shift;
+        self.select_entry_with_range(entry_idx, extend, scroll_strategy, cx);
 
-        if event.click_count() >= 2 {
+        if event.click_count() >= 2 && !extend {
             self.open_commit_view(entry_idx, window, cx);
         }
     }
@@ -3923,7 +4213,7 @@ impl Render for GitGraph {
                         )
                         .child({
                             let row_height = Self::row_height(window, cx);
-                            let selected_entry_idx = self.selected_entry_idx;
+                            let selected_rows = self.selected_rows();
                             let hovered_entry_idx = self.hovered_entry_idx;
                             let context_menu_target_index = self
                                 .context_menu
@@ -3965,7 +4255,9 @@ impl Render for GitGraph {
                                 .width_config(table_width_config)
                                 .column_filter(table_filter)
                                 .map_row(move |(index, row), window, cx| {
-                                    let is_selected = selected_entry_idx == Some(index);
+                                    let is_selected = selected_rows
+                                        .as_ref()
+                                        .is_some_and(|rows| rows.contains(&index));
                                     let is_hovered = hovered_entry_idx == Some(index);
                                     let is_context_menu_target =
                                         context_menu_target_index == Some(index);
@@ -4119,6 +4411,24 @@ impl Render for GitGraph {
             .track_focus(&self.focus_handle)
             .size_full()
             .bg(cx.theme().colors().editor_background)
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                if !event.keystroke.modifiers.shift
+                    || this.search_state.editor.focus_handle(cx).is_focused(window)
+                {
+                    return;
+                }
+                let Some(last) = this.graph_data.commits.len().checked_sub(1) else {
+                    return;
+                };
+                let current = this.selected_entry_idx.unwrap_or(0);
+                let next = match event.keystroke.key.as_ref() {
+                    "up" => current.saturating_sub(1),
+                    "down" => (current + 1).min(last),
+                    _ => return,
+                };
+                this.select_entry_with_range(next, true, ScrollStrategy::Nearest, cx);
+                cx.stop_propagation();
+            }))
             .on_action(cx.listener(|this, _: &OpenCommitView, window, cx| {
                 this.open_selected_commit_view(window, cx);
             }))
@@ -7323,6 +7633,10 @@ mod tests {
 
         let mut rng = StdRng::seed_from_u64(42);
         let commits = generate_random_commit_dag(&mut rng, 10, false);
+        fs.set_head_and_index_for_repo(
+            Path::new("/project/.git"),
+            &[("file.txt", "content".into())],
+        );
         fs.set_graph_commits(Path::new("/project/.git"), commits);
 
         let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
@@ -7476,6 +7790,54 @@ mod tests {
         cx.run_until_parked();
         git_graph.read_with(&*cx, |graph, _| {
             assert_eq!(graph.selected_entry_idx, Some(0));
+        });
+
+        git_graph.update_in(cx, |graph, window, cx| {
+            let mut click = gpui::MouseClickEvent::default();
+            click.up.modifiers.shift = true;
+            graph.handle_entry_click(
+                2,
+                &ClickEvent::Mouse(click),
+                ScrollStrategy::Nearest,
+                None,
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        git_graph.read_with(&*cx, |graph, _| {
+            assert_eq!(graph.selected_rows(), Some(0..=2));
+            let commits = graph
+                .commit_range_rows
+                .iter()
+                .filter_map(|row| match row {
+                    CommitRangeRow::Commit(sha) => Some(*sha),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                commits,
+                graph.graph_data.commits[..=2]
+                    .iter()
+                    .map(|commit| commit.data.sha)
+                    .collect::<Vec<_>>()
+            );
+            assert!(graph.commit_range_rows.iter().any(|row| matches!(
+                row, CommitRangeRow::File(_, file) if file.repo_path.as_unix_str() == "file.txt"
+            )));
+        });
+
+        cx.simulate_keystrokes("shift-up");
+        git_graph.read_with(&*cx, |graph, _| {
+            assert_eq!(graph.selected_rows(), Some(0..=1))
+        });
+        git_graph.update(cx, |graph, cx| {
+            graph.select_entry(1, ScrollStrategy::Nearest, cx)
+        });
+        cx.run_until_parked();
+        git_graph.read_with(&*cx, |graph, _| {
+            assert_eq!(graph.selected_rows(), Some(1..=1));
+            assert!(graph.commit_range_rows.is_empty());
         });
     }
 
