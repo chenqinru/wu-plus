@@ -32,6 +32,7 @@
   "Ignored": "已忽略",
   "Include Externals": "包含 Externals",
   "Include in SVN Commit": "纳入 SVN 提交",
+  "Selected new and locally deleted files will be registered with SVN before committing.": "提交前将自动向 SVN 登记选中的新增文件和本地已删除的文件。",
   "Incoming": "传入版本",
   "Install the Subversion extension to enable this panel.": "安装 Subversion 扩展以启用此面板。",
   "Keep Working Copy": "保留当前工作副本",

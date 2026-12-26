@@ -349,7 +349,7 @@ impl SvnPanel {
                 ("diff", Output::Diff)
             };
             let menu = menu
-                .when(change.committable(), |menu| {
+                .when(change.can_include_in_commit(), |menu| {
                     menu.item(
                         ContextMenuEntry::new(t!("Include in SVN Commit"))
                             .toggle(ui::IconPosition::End, selected)
@@ -666,7 +666,7 @@ impl SvnPanel {
         self.repo()
             .into_iter()
             .flat_map(|repo| &repo.entries)
-            .filter(|entry| entry.committable())
+            .filter(|entry| entry.can_include_in_commit())
             .map(|entry| entry.path.clone())
             .collect()
     }
@@ -1570,21 +1570,24 @@ impl SvnPanel {
                     stat.deleted,
                 ))
             })
-            .when(change.item == "unversioned", |row| {
-                let path = path.clone();
-                row.child(
-                    IconButton::new(format!("svn-add-{path}"), IconName::Plus)
-                        .icon_size(IconSize::Small)
-                        .disabled(self.busy)
-                        .tooltip(Tooltip::text(t!("SVN Add")))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.active_path = Some(path.clone());
-                            this.write_paths("add", vec![path.clone()], window, cx);
-                        })),
-                )
-            })
-            .when(change.committable(), |row| {
+            .when(
+                change.item == "unversioned" && !change.can_include_in_commit(),
+                |row| {
+                    let path = path.clone();
+                    row.child(
+                        IconButton::new(format!("svn-add-{path}"), IconName::Plus)
+                            .icon_size(IconSize::Small)
+                            .disabled(self.busy)
+                            .tooltip(Tooltip::text(t!("SVN Add")))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.active_path = Some(path.clone());
+                                this.write_paths("add", vec![path.clone()], window, cx);
+                            })),
+                    )
+                },
+            )
+            .when(change.can_include_in_commit(), |row| {
                 let path = path.clone();
                 row.child(
                     Checkbox::new(format!("svn-select-{path}"), checked.into())
@@ -1728,7 +1731,7 @@ impl SvnPanel {
                 };
                 match key {
                     "enter" => self.activate_change(change.clone(), window, cx),
-                    "space" if change.committable() => {
+                    "space" if change.can_include_in_commit() => {
                         let checked = self.selected_paths.contains(&change.path);
                         self.select_change(change.path.clone(), !checked, cx);
                     }
@@ -1774,7 +1777,9 @@ impl SvnPanel {
         self.repo()
             .into_iter()
             .flat_map(|repo| &repo.entries)
-            .filter(|entry| entry.committable() && self.selected_paths.contains(&entry.path))
+            .filter(|entry| {
+                entry.can_include_in_commit() && self.selected_paths.contains(&entry.path)
+            })
             .map(|entry| entry.path.clone())
             .collect()
     }

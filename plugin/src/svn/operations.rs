@@ -215,7 +215,7 @@ pub(super) fn commit_scope(
                     "{path} is no longer an SVN change. Refresh the selection."
                 ))
             })?;
-        if !entry.committable() {
+        if !entry.committable() && !entry.needs_commit_registration() {
             return Err(invalid(format!(
                 "{path} cannot be committed in its current state."
             )));
@@ -256,6 +256,65 @@ pub(super) fn commit_scope(
         file_target(&copy.root, &entry.path)?;
     }
     Ok(entries)
+}
+
+fn prepare_commit_files(
+    copy: &WorkingCopy,
+    entries: &[read::Change],
+    cancellation: &Cancellation,
+) -> Result<bool> {
+    let mut additions = Vec::new();
+    let mut deletions = Vec::new();
+    for entry in entries
+        .iter()
+        .filter(|entry| entry.needs_commit_registration())
+    {
+        let target = file_target(&copy.root, &entry.path)?;
+        match (entry.item.as_str(), target.symlink_metadata()) {
+            ("unversioned", Ok(metadata)) if metadata.is_file() || metadata.is_symlink() => {
+                additions.push(peg(target));
+            }
+            ("missing", Err(error)) if error.kind() == io::ErrorKind::NotFound => {
+                deletions.push(peg(target));
+            }
+            (_, Err(error)) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
+            _ => {
+                return Err(invalid(format!(
+                    "{} changed on disk. Refresh the SVN selection.",
+                    entry.path
+                )));
+            }
+        }
+    }
+    let prepared = !additions.is_empty() || !deletions.is_empty();
+    for (args, targets) in [
+        (flags(&["add", "--depth", "empty"]), additions),
+        // Keep a local file if another process recreates it after the check above.
+        (flags(&["delete", "--keep-local"]), deletions),
+    ] {
+        if !targets.is_empty() {
+            command(
+                Some(&copy.root),
+                args,
+                targets,
+                &Auth::default(),
+                None,
+                cancellation,
+            )
+            .map_err(retain_commit_preparation)?;
+        }
+    }
+    Ok(prepared)
+}
+
+fn retain_commit_preparation(mut error: RpcError) -> RpcError {
+    if error.kind == "cancelled" {
+        error.kind = "svn";
+    }
+    error.message.push_str(
+        "\nAny SVN additions or deletions already scheduled are kept in the working copy.",
+    );
+    error
 }
 
 fn ensure_file_external_excluded(
@@ -611,6 +670,7 @@ pub(super) fn run(params: Write, cancellation: &Cancellation) -> Result<Value> {
     let copy = root_info(&root, cancellation)?;
     ensure_expected_url(&copy, params.expected_url.as_deref())?;
     let mut argument_file = None;
+    let mut commit_entries = Vec::new();
     let (args, targets, touches_server) = match action {
         Operation::Update {
             revision,
@@ -663,20 +723,21 @@ pub(super) fn run(params: Write, cancellation: &Cancellation) -> Result<Value> {
         Operation::Commit {
             paths,
             message: value,
-        } => (
-            with_message(
+        } => {
+            let args = with_message(
                 // SVN copies repository history recursively even at this depth.
                 // Local edits under a selected directory still need explicit targets.
                 flags(&["commit", "--depth", "empty"]),
                 message(&value)?,
                 &mut argument_file,
-            )?,
-            commit_scope(&copy, paths, cancellation)?
-                .into_iter()
-                .map(|entry| peg(copy.root.join(entry.path)))
-                .collect(),
-            true,
-        ),
+            )?;
+            commit_entries = commit_scope(&copy, paths, cancellation)?;
+            let targets = commit_entries
+                .iter()
+                .map(|entry| peg(copy.root.join(&entry.path)))
+                .collect();
+            (args, targets, true)
+        }
         Operation::CopyBranch {
             source,
             destination,
@@ -893,6 +954,7 @@ pub(super) fn run(params: Write, cancellation: &Cancellation) -> Result<Value> {
             cancellation,
         )?;
     }
+    let prepared = prepare_commit_files(&copy, &commit_entries, cancellation)?;
     let output = command(
         Some(&copy.root),
         args,
@@ -919,7 +981,14 @@ pub(super) fn run(params: Write, cancellation: &Cancellation) -> Result<Value> {
                 .map(|error| error.message);
             Ok(json!({"text":content,"working_copy_url":working_copy_url,"warning":warning}))
         }
-        Err(error) if writes_to_server => Err(write_outcome(error)),
+        Err(error) if writes_to_server => {
+            let error = write_outcome(error);
+            Err(if prepared {
+                retain_commit_preparation(error)
+            } else {
+                error
+            })
+        }
         Err(error) => Err(error),
     }
 }

@@ -1632,9 +1632,9 @@ impl Render for WorktreeDiffToolbar {
                         if let Some(path) = &path {
                             this.update_panel(cx, |panel, cx| {
                                 if panel.repo().is_some_and(|repo| {
-                                    repo.entries
-                                        .iter()
-                                        .any(|entry| entry.path == *path && entry.committable())
+                                    repo.entries.iter().any(|entry| {
+                                        entry.path == *path && entry.can_include_in_commit()
+                                    })
                                 }) {
                                     panel.select_change(
                                         path.clone(),

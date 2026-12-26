@@ -193,6 +193,116 @@ fn commit_diff_includes_deleted_files_when_repository_is_unavailable() {
 }
 
 #[test]
+fn commit_registers_only_selected_new_and_missing_files() {
+    let fixture = Repos::new();
+    let root = &fixture.a;
+    let new_file = "selected @.txt";
+    fs::write(root.join("other-deletion.txt"), "keep in repository\n").unwrap();
+    svn(root, &["add", "other-deletion.txt"]);
+    svn(root, &["commit", "-m", "seed another tracked file"]);
+    fs::remove_file(root.join("other-deletion.txt")).unwrap();
+    fs::remove_file(root.join("text.txt")).unwrap();
+    fs::write(root.join(new_file), "new selected content\n").unwrap();
+    fs::write(root.join("unselected.txt"), "unselected new content\n").unwrap();
+    fs::write(root.join("unchanged.txt"), "unselected edit\n").unwrap();
+    fs::create_dir(root.join("unversioned-directory")).unwrap();
+    fs::write(
+        root.join("unversioned-directory/child.txt"),
+        "unselected child\n",
+    )
+    .unwrap();
+
+    let before = entries(root);
+    let diff = root_request(
+        "read",
+        root,
+        json!({"operation":"commit_diff","paths":[new_file,"text.txt"]}),
+    );
+    let diff = diff["text"].as_str().unwrap();
+    assert!(diff.contains("+new selected content\n"), "{diff}");
+    assert!(diff.contains("-original\n"), "{diff}");
+    assert!(!diff.contains("unselected"), "{diff}");
+    assert_eq!(entries(root), before);
+
+    let error = handle(
+        "write",
+        json!({"root":root,"operation":"commit","paths":[new_file,"unversioned-directory"],"message":"reject directory"}),
+        &Cancellation::default(),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind, "invalid_params");
+    assert_eq!(entries(root), before);
+
+    root_request(
+        "write",
+        root,
+        json!({"operation":"commit","paths":[new_file,"text.txt"],"message":"commit selected additions and deletions"}),
+    );
+    svn(&fixture.b, &["update"]);
+    assert_eq!(
+        fs::read_to_string(fixture.b.join(new_file)).unwrap(),
+        "new selected content\n"
+    );
+    assert!(!fixture.b.join("text.txt").exists());
+    assert!(!fixture.b.join("unselected.txt").exists());
+    assert!(!fixture.b.join("unversioned-directory").exists());
+    assert_eq!(
+        fs::read_to_string(fixture.b.join("unchanged.txt")).unwrap(),
+        "leave this file alone\n"
+    );
+    assert!(fixture.b.join("other-deletion.txt").is_file());
+    let mut remaining = before;
+    remaining.retain(|entry| entry["path"] != new_file && entry["path"] != "text.txt");
+    assert_eq!(entries(root), remaining);
+}
+
+#[test]
+fn failed_commit_keeps_prepared_files_available_for_retry() {
+    let fixture = Repos::new();
+    let root = &fixture.a;
+    fs::write(fixture.b.join("text.txt"), "newer repository content\n").unwrap();
+    svn(&fixture.b, &["commit", "-m", "outdate the selected edit"]);
+    fs::write(root.join("text.txt"), "local conflicting edit\n").unwrap();
+    fs::write(root.join("new.txt"), "new file\n").unwrap();
+    fs::remove_file(root.join("unchanged.txt")).unwrap();
+
+    let error = handle(
+        "write",
+        json!({"root":root,"operation":"commit","paths":["new.txt","text.txt","unchanged.txt"],"message":"try stale selection"}),
+        &Cancellation::default(),
+    )
+    .unwrap_err();
+    assert!(
+        error.message.contains("kept in the working copy"),
+        "{error:?}"
+    );
+    let status = entries(root);
+    assert!(
+        status
+            .iter()
+            .any(|entry| entry["path"] == "new.txt" && entry["item"] == "added")
+    );
+    assert!(
+        status
+            .iter()
+            .any(|entry| entry["path"] == "unchanged.txt" && entry["item"] == "deleted")
+    );
+
+    root_request(
+        "write",
+        root,
+        json!({"operation":"commit","paths":["new.txt","unchanged.txt"],"message":"retry without the stale edit"}),
+    );
+    svn(&fixture.b, &["update"]);
+    assert!(fixture.b.join("new.txt").is_file());
+    assert!(!fixture.b.join("unchanged.txt").exists());
+    assert_eq!(
+        fs::read_to_string(root.join("text.txt")).unwrap(),
+        "local conflicting edit\n"
+    );
+}
+
+#[test]
 fn discovery_and_precise_commits_cover_nested_copies_and_special_names() {
     let fixture = Repos::new();
     let root = &fixture.a;

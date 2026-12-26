@@ -128,6 +128,17 @@ impl Change {
                 "added" | "deleted" | "modified" | "replaced"
             ) || self.item == "normal" && self.props == "modified")
     }
+
+    fn needs_commit_registration(&self) -> bool {
+        !self.is_dir
+            && !self.conflicted()
+            && !self.file_external
+            && matches!(self.item.as_str(), "unversioned" | "missing")
+    }
+
+    fn can_include_in_commit(&self) -> bool {
+        self.committable() || self.needs_commit_registration()
+    }
 }
 
 #[derive(Deserialize)]

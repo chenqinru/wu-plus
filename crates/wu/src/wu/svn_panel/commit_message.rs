@@ -112,6 +112,12 @@ impl SvnPanel {
                 "Directory copies, replacements, and deletions may affect the entire subtree."
             ));
         }
+        if scope.needs_registration {
+            detail.push('\n');
+            detail.push_str(&t!(
+                "Selected new and locally deleted files will be registered with SVN before committing."
+            ));
+        }
         self.confirm(
             t!("SVN Commit"),
             detail,
@@ -130,11 +136,15 @@ impl SvnPanel {
             paths.contains(&entry.path)
                 && (entry.copied || matches!(entry.item.as_str(), "deleted" | "replaced"))
         });
+        let needs_registration = repo.entries.iter().any(|entry| {
+            self.selected_paths.contains(&entry.path) && entry.needs_commit_registration()
+        });
         Some(CommitScope {
             root: repo.copy.root.clone(),
             url: repo.copy.url.clone(),
             paths,
             affects_subtree,
+            needs_registration,
         })
     }
 
@@ -419,6 +429,7 @@ struct CommitScope {
     url: String,
     paths: Vec<String>,
     affects_subtree: bool,
+    needs_registration: bool,
 }
 
 struct CommitDraftModal {

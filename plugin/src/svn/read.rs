@@ -163,6 +163,13 @@ impl Change {
                 "added" | "modified" | "deleted" | "replaced"
             ) || (self.item == "normal" && self.props == "modified"))
     }
+
+    pub(super) fn needs_commit_registration(&self) -> bool {
+        !self.is_dir
+            && !self.conflict()
+            && !self.file_external
+            && matches!(self.item.as_str(), "unversioned" | "missing")
+    }
 }
 
 fn relative(root: &Path, path: &str) -> Option<String> {
@@ -975,7 +982,23 @@ fn commit_diff(
         cancellation.check()?;
         // SVN may descend into an added directory even with --depth empty in a
         // diff. Read the selected directory's properties directly.
-        if !entry.is_dir {
+        if entry.needs_commit_registration() {
+            let diff = working_diff(copy, &entry.path, Some(entry), cancellation)?;
+            let (side, prefix) = if entry.item == "unversioned" {
+                ("head", '+')
+            } else {
+                ("base", '-')
+            };
+            if let Some(content) = diff["file"][side].as_str() {
+                let _ = writeln!(output, "\nFile: {}", entry.path);
+                for line in content.lines() {
+                    let _ = writeln!(output, "{prefix}{line}");
+                    if output.len() >= MAX_BYTES {
+                        break;
+                    }
+                }
+            }
+        } else if !entry.is_dir {
             file_targets.push(literal_local_target(&entry.path));
         } else if entry.props == "modified" {
             let details = property_diff(&entry.path, "BASE".into(), "WORKING".into(), |head| {

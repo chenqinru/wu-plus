@@ -207,7 +207,7 @@ impl<'a> Directory<'a> {
                 .into_iter()
                 .chain(self.files.iter().copied())
                 .map(|(_, change)| change)
-                .filter(|entry| entry.committable())
+                .filter(|entry| entry.can_include_in_commit())
                 .map(|entry| entry.path.clone()),
         );
         for child in self.children.values() {
@@ -287,7 +287,9 @@ impl ViewOptions {
             (_, Group::None) => Section::All,
             ("unversioned", Group::Status) => Section::Untracked,
             (_, Group::Status) => Section::Tracked,
-            (_, Group::Selection) if entry.committable() && checked.contains(&entry.path) => {
+            (_, Group::Selection)
+                if entry.can_include_in_commit() && checked.contains(&entry.path) =>
+            {
                 Section::Checked
             }
             (_, Group::Selection) => Section::Unchecked,
@@ -529,7 +531,7 @@ impl SvnPanel {
             if section != Section::All {
                 let paths = entries
                     .iter()
-                    .filter(|(_, entry)| entry.committable())
+                    .filter(|(_, entry)| entry.can_include_in_commit())
                     .map(|(_, entry)| entry.path.clone())
                     .collect::<Vec<_>>();
                 rows.push(Row::Section {
