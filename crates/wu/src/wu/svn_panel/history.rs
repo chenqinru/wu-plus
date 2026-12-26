@@ -1,6 +1,9 @@
 use super::*;
 use futures::future::WeakShared;
-use git_ui::git_graph::{CommitLogSelection, CommitLogSelectionMode, SelectedCommitRows};
+use git_ui::git_graph::{
+    ChangedFilesQuery, CommitLogSelection, CommitLogSelectionMode, SelectedCommitRows,
+    changed_files_search_bar, new_changed_files_search,
+};
 use gpui::{
     ClickEvent, DefiniteLength, ListAlignment, ListOffset, ListState, ScrollStrategy, SharedString,
     UniformListScrollHandle, list, uniform_list,
@@ -338,10 +341,12 @@ mod tests {
             assert!(log.selected_rows().iter().eq([0, 2]));
             assert_eq!(log.commit_range_files.len(), 1);
             assert_eq!(log.commit_range_files[0].revisions, [12, 5]);
-            let tree =
-                |log: &LogView| log.path_tree(log.commit_range_files.iter().map(|file| &file.path));
+            let tree = |log: &LogView, query: &ChangedFilesQuery| {
+                log.path_tree(log.commit_range_files.iter().map(|file| &file.path), query)
+            };
+            let empty_query = ChangedFilesQuery::default();
             assert!(matches!(
-                tree(log).as_slice(),
+                tree(log, &empty_query).as_slice(),
                 [
                     LogTreeRow::Directory { depth: 0, .. },
                     LogTreeRow::File { index: 0, depth: 1 }
@@ -349,12 +354,26 @@ mod tests {
             ));
             log.collapsed_paths.insert("/project".into());
             assert_eq!(
-                tree(log),
+                tree(log, &empty_query),
                 [LogTreeRow::Directory {
                     path: "/project".into(),
                     depth: 0
                 }]
             );
+            log.changed_files_search
+                .update(cx, |editor, cx| editor.set_text("PROJECT/FILE", window, cx));
+            let query = ChangedFilesQuery::read(&log.changed_files_search, cx);
+            assert!(matches!(
+                tree(log, &query).as_slice(),
+                [
+                    LogTreeRow::Directory { .. },
+                    LogTreeRow::File { index: 0, .. }
+                ]
+            ));
+            log.changed_files_search
+                .update(cx, |editor, cx| editor.set_text("missing", window, cx));
+            let query = ChangedFilesQuery::read(&log.changed_files_search, cx);
+            assert!(tree(log, &query).is_empty());
             log.toggle_file_view(cx);
             assert!(!log.tree_view);
             assert!(log.selected_rows().iter().eq([0, 2]));
@@ -1640,6 +1659,7 @@ struct LogView {
     columns: Entity<RedistributableColumnsState>,
     details_scroll: ScrollHandle,
     range_scroll: UniformListScrollHandle,
+    changed_files_search: Entity<Editor>,
     tree_view: bool,
     collapsed_paths: BTreeSet<String>,
     stats: VecDeque<(u64, Option<DiffStat>)>,
@@ -1709,6 +1729,10 @@ impl LogView {
             columns,
             details_scroll: ScrollHandle::new(),
             range_scroll: UniformListScrollHandle::new(),
+            changed_files_search: new_changed_files_search(window, cx, |this| {
+                this.details_scroll.set_offset(gpui::point(px(0.), px(0.)));
+                this.range_scroll.scroll_to_item(0, ScrollStrategy::Top);
+            }),
             tree_view: true,
             collapsed_paths: BTreeSet::new(),
             stats: VecDeque::new(),
@@ -2108,6 +2132,18 @@ impl LogView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .changed_files_search
+            .focus_handle(cx)
+            .is_focused(window)
+        {
+            if event.keystroke.key == "escape" && !self.changed_files_search.read(cx).is_empty(cx) {
+                self.changed_files_search
+                    .update(cx, |editor, cx| editor.set_text("", window, cx));
+                cx.stop_propagation();
+            }
+            return;
+        }
         let search_focused = self.search.focus_handle(cx).is_focused(window);
         match event.keystroke.key.as_ref() {
             "enter" if search_focused && !self.query.is_empty() => {
@@ -2166,12 +2202,17 @@ impl LogView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let tree = self
-            .tree_view
-            .then(|| self.path_tree(self.commit_range_files.iter().map(|file| &file.path)));
-        let count_rows = tree
-            .as_ref()
-            .map_or(self.commit_range_files.len(), Vec::len);
+        let query = ChangedFilesQuery::read(&self.changed_files_search, cx);
+        let paths = self.commit_range_files.iter().map(|file| &file.path);
+        let matching_files = paths
+            .clone()
+            .enumerate()
+            .filter_map(|(index, file)| query.matches(&file.path).then_some(index))
+            .collect::<Vec<_>>();
+        let tree = self.tree_view.then(|| self.path_tree(paths, &query));
+        let count_rows = tree.as_ref().map_or(matching_files.len(), Vec::len);
+        let no_matches =
+            !query.is_empty() && matching_files.is_empty() && !self.commit_range_files.is_empty();
         v_flex()
             .min_w_0()
             .size_full()
@@ -2186,6 +2227,8 @@ impl LogView {
                 }),
             ))
             .child(ui::Divider::horizontal())
+            .child(changed_files_search_bar(&self.changed_files_search, cx))
+            .when(no_matches, |panel| panel.child(query.no_matches()))
             .when(self.commit_range_files.is_empty(), |panel| {
                 panel.child(
                     Label::new(t!("No changed files"))
@@ -2203,7 +2246,13 @@ impl LogView {
                             "svn-log-commit-range-files",
                             count_rows,
                             cx.processor(move |this, rows, _, cx| {
-                                this.commit_range_file_rows(rows, tree.as_deref(), cx)
+                                this.commit_range_file_rows(
+                                    rows,
+                                    tree.as_deref(),
+                                    &matching_files,
+                                    &query,
+                                    cx,
+                                )
                             }),
                         )
                         .size_full()
@@ -2218,40 +2267,47 @@ impl LogView {
         &self,
         rows: Range<usize>,
         tree: Option<&[LogTreeRow]>,
+        matching_files: &[usize],
+        query: &ChangedFilesQuery,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         rows.filter_map(|index| {
             let (file_index, depth) = if let Some(tree) = tree {
                 match tree.get(index)? {
                     LogTreeRow::Directory { path, depth } => {
-                        return Some(self.directory_row(path, *depth, cx));
+                        return Some(self.directory_row(path, *depth, query, cx));
                     }
                     LogTreeRow::File { index, depth } => (*index, *depth),
                 }
             } else {
-                (index, 0)
+                (*matching_files.get(index)?, 0)
             };
             let flat = tree.is_none();
             let file = self.commit_range_files.get(file_index)?;
             if let [revision] = file.revisions.as_slice() {
-                return Some(self.changed_path_row(&file.path, depth, flat, *revision, cx));
+                return Some(self.changed_path_row(&file.path, depth, flat, *revision, query, cx));
             }
             let panel = self.panel.clone();
             let root = self.root.clone();
-            let row =
-                Self::changed_path_item(("svn-range-file", index).into(), &file.path, depth, flat)
-                    .on_click({
-                        let panel = panel.clone();
-                        let root = root.clone();
-                        let file = file.clone();
-                        move |_, window, cx| {
-                            panel
-                                .update(cx, |panel, cx| {
-                                    panel.open_revision_file_range(root.clone(), &file, window, cx);
-                                })
-                                .log_err();
-                        }
-                    });
+            let row = Self::changed_path_item(
+                ("svn-range-file", index).into(),
+                &file.path,
+                depth,
+                flat,
+                query,
+            )
+            .on_click({
+                let panel = panel.clone();
+                let root = root.clone();
+                let file = file.clone();
+                move |_, window, cx| {
+                    panel
+                        .update(cx, |panel, cx| {
+                            panel.open_revision_file_range(root.clone(), &file, window, cx);
+                        })
+                        .log_err();
+                }
+            });
             let file = file.clone();
             Some(
                 right_click_menu(("svn-range-file-menu", index))
@@ -2293,6 +2349,8 @@ impl LogView {
         let border = colors.border_variant;
         let author_background = colors.element_background;
         let files = entry.paths.iter().filter(|path| path.kind != "dir").count();
+        let query = ChangedFilesQuery::read(&self.changed_files_search, cx);
+        let changed_paths = self.changed_paths(entry, &query, cx);
         v_flex()
             .min_w_0()
             .size_full()
@@ -2423,6 +2481,10 @@ impl LogView {
                         )
                     }),
             )
+            .child(changed_files_search_bar(&self.changed_files_search, cx))
+            .when(!query.is_empty() && changed_paths.is_empty(), |panel| {
+                panel.child(query.no_matches())
+            })
             .child(
                 div()
                     .relative()
@@ -2435,7 +2497,7 @@ impl LogView {
                             .min_h_0()
                             .track_scroll(&self.details_scroll)
                             .overflow_y_scroll()
-                            .children(self.changed_paths(entry, cx)),
+                            .children(changed_paths),
                     )
                     .vertical_scrollbar_for(&self.details_scroll, window, cx),
             )
@@ -2459,19 +2521,25 @@ impl LogView {
             .into_any_element()
     }
 
-    fn changed_paths(&self, entry: &Revision, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn changed_paths(
+        &self,
+        entry: &Revision,
+        query: &ChangedFilesQuery,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
         if self.tree_view {
-            self.path_tree(entry.paths.iter())
+            self.path_tree(entry.paths.iter(), query)
                 .into_iter()
                 .filter_map(|row| match row {
                     LogTreeRow::Directory { path, depth } => {
-                        Some(self.directory_row(&path, depth, cx))
+                        Some(self.directory_row(&path, depth, query, cx))
                     }
                     LogTreeRow::File { index, depth } => Some(self.changed_path_row(
                         entry.paths.get(index)?,
                         depth,
                         false,
                         entry.revision,
+                        query,
                         cx,
                     )),
                 })
@@ -2480,24 +2548,44 @@ impl LogView {
             entry
                 .paths
                 .iter()
-                .map(|path| self.changed_path_row(path, 0, true, entry.revision, cx))
+                .filter(|path| query.is_empty() || path.kind != "dir" && query.matches(&path.path))
+                .map(|path| self.changed_path_row(path, 0, true, entry.revision, query, cx))
                 .collect()
         }
     }
 
-    fn path_tree<'a>(&self, paths: impl Iterator<Item = &'a ChangedPath>) -> Vec<LogTreeRow> {
+    fn path_tree<'a>(
+        &self,
+        paths: impl Iterator<Item = &'a ChangedPath>,
+        query: &ChangedFilesQuery,
+    ) -> Vec<LogTreeRow> {
         let mut tree = LogDirectory::default();
         for (index, path) in paths.enumerate() {
-            tree.insert(path, index);
+            if query.is_empty() || path.kind != "dir" && query.matches(&path.path) {
+                tree.insert(path, index);
+            }
         }
         let mut rows = Vec::new();
-        tree.flatten("", 0, &self.collapsed_paths, &mut rows);
+        let expanded = BTreeSet::new();
+        let collapsed = if query.is_empty() {
+            &self.collapsed_paths
+        } else {
+            &expanded
+        };
+        tree.flatten("", 0, collapsed, &mut rows);
         rows
     }
 
-    fn directory_row(&self, path: &str, depth: usize, cx: &mut Context<Self>) -> AnyElement {
-        let expanded = !self.collapsed_paths.contains(path);
+    fn directory_row(
+        &self,
+        path: &str,
+        depth: usize,
+        query: &ChangedFilesQuery,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let expanded = !query.is_empty() || !self.collapsed_paths.contains(path);
         let name = path.rsplit('/').next().unwrap_or(path);
+        let label = query.label(name.to_owned().into(), path, path.len() - name.len());
         let path = path.to_owned();
         ui::ListItem::new(format!("svn-log-directory-{path}"))
             .spacing(ui::ListItemSpacing::Sparse)
@@ -2512,21 +2600,18 @@ impl LogView {
                 .size(IconSize::Small)
                 .color(Color::Muted),
             )
-            .child(
-                Label::new(name.to_owned())
-                    .size(LabelSize::Small)
-                    .color(Color::Muted)
-                    .truncate(),
-            )
+            .child(label.color(Color::Muted).truncate())
             .tooltip(Tooltip::text(path.clone()))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if expanded {
-                    this.collapsed_paths.insert(path.clone());
-                } else {
-                    this.collapsed_paths.remove(&path);
-                }
-                cx.notify();
-            }))
+            .when(query.is_empty(), |row| {
+                row.on_click(cx.listener(move |this, _, _, cx| {
+                    if expanded {
+                        this.collapsed_paths.insert(path.clone());
+                    } else {
+                        this.collapsed_paths.remove(&path);
+                    }
+                    cx.notify();
+                }))
+            })
             .into_any_element()
     }
 
@@ -2536,6 +2621,7 @@ impl LogView {
         depth: usize,
         flat: bool,
         revision: u64,
+        query: &ChangedFilesQuery,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let path = change.path.clone();
@@ -2546,6 +2632,7 @@ impl LogView {
             change,
             depth,
             flat,
+            query,
         )
         .when(openable, |row| {
             let path = path.clone();
@@ -2582,6 +2669,7 @@ impl LogView {
         change: &ChangedPath,
         depth: usize,
         flat: bool,
+        query: &ChangedFilesQuery,
     ) -> ui::ListItem {
         let (parent, name) = change.path.rsplit_once('/').unwrap_or(("", &change.path));
         ui::ListItem::new(id)
@@ -2601,15 +2689,19 @@ impl LogView {
                     .min_w_0()
                     .gap_1p5()
                     .child(
-                        Label::new(name.to_owned())
-                            .size(LabelSize::Small)
+                        query
+                            .label(
+                                name.to_owned().into(),
+                                &change.path,
+                                change.path.len() - name.len(),
+                            )
                             .truncate()
-                            .when(change.action == "D", Label::strikethrough),
+                            .when(change.action == "D", |label| label.strikethrough()),
                     )
                     .when(flat && !parent.is_empty(), |row| {
                         row.child(
-                            Label::new(parent.to_owned())
-                                .size(LabelSize::Small)
+                            query
+                                .label(parent.to_owned().into(), &change.path, 0)
                                 .color(Color::Muted)
                                 .truncate_middle(),
                         )

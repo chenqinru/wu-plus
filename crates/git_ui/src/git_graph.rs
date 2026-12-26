@@ -6,7 +6,7 @@ use crate::{
     git_status_icon,
 };
 use collections::{BTreeMap, BTreeSet, HashMap, IndexSet};
-use editor::Editor;
+use editor::{Editor, EditorEvent};
 use file_icons::FileIcons;
 use git::{
     BuildCommitPermalinkParams, GitHostingProviderRegistry, GitRemote, Oid, ParsedGitRemote,
@@ -215,6 +215,110 @@ struct ChangedFileEntry {
     repo_path: RepoPath,
 }
 
+pub fn new_changed_files_search<T: 'static>(
+    window: &mut Window,
+    cx: &mut Context<T>,
+    reset_scroll: impl Fn(&mut T) + 'static,
+) -> Entity<Editor> {
+    let search = cx.new(|cx| {
+        let mut editor = Editor::single_line(window, cx);
+        editor.set_placeholder_text(&t!("Search changed files…"), window, cx);
+        editor
+    });
+    cx.subscribe(&search, move |this, _, event, cx| {
+        if matches!(event, EditorEvent::BufferEdited) {
+            reset_scroll(this);
+            cx.notify();
+        }
+    })
+    .detach();
+    search
+}
+
+pub fn changed_files_search_bar(search: &Entity<Editor>, cx: &App) -> impl IntoElement {
+    let colors = cx.theme().colors();
+    let clear = {
+        let search = search.clone();
+        move |window: &mut Window, cx: &mut App| {
+            search.update(cx, |editor, cx| {
+                editor.set_text("", window, cx);
+                editor.focus_handle(cx).focus(window, cx);
+            });
+        }
+    };
+    h_flex()
+        .flex_none()
+        .mx_2()
+        .my_1()
+        .min_w_0()
+        .h_7()
+        .gap_1()
+        .px_1p5()
+        .border_1()
+        .border_color(colors.border_variant)
+        .rounded_md()
+        .bg(colors.toolbar_background)
+        .track_focus(&search.focus_handle(cx))
+        .child(
+            Icon::new(IconName::MagnifyingGlass)
+                .size(IconSize::Small)
+                .color(Color::Muted),
+        )
+        .child(div().flex_1().min_w_0().child(search.clone()))
+        .when(!search.read(cx).is_empty(cx), |bar| {
+            let clear_by_key = clear.clone();
+            bar.on_action(move |_: &Cancel, window, cx| clear_by_key(window, cx))
+                .child(
+                    IconButton::new("clear-changed-files-search", IconName::Close)
+                        .icon_size(IconSize::Small)
+                        .tooltip(Tooltip::text(t!("Clear Search")))
+                        .on_click(move |_, window, cx| clear(window, cx)),
+                )
+        })
+}
+
+#[derive(Clone, Default)]
+pub struct ChangedFilesQuery(String);
+
+impl ChangedFilesQuery {
+    pub fn read(search: &Entity<Editor>, cx: &App) -> Self {
+        Self(search.read(cx).text(cx).trim().to_ascii_lowercase())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn matches(&self, path: &str) -> bool {
+        self.is_empty() || path.to_ascii_lowercase().contains(&self.0)
+    }
+
+    pub fn label(&self, text: SharedString, path: &str, offset: usize) -> HighlightedLabel {
+        let ranges = if self.is_empty() {
+            Vec::new()
+        } else {
+            let end = offset + text.len();
+            path.to_ascii_lowercase()
+                .match_indices(&self.0)
+                .filter_map(|(start, matched)| {
+                    let left = start.max(offset);
+                    let right = (start + matched.len()).min(end);
+                    (left < right).then(|| left - offset..right - offset)
+                })
+                .collect()
+        };
+        HighlightedLabel::from_ranges(text, ranges)
+            .size(LabelSize::Small)
+            .single_line()
+    }
+
+    pub fn no_matches(&self) -> Label {
+        Label::new(t!("No matching files"))
+            .color(Color::Muted)
+            .mx_2()
+    }
+}
+
 impl ChangedFileEntry {
     fn from_commit_file(file: &CommitFile) -> Self {
         Self::from_path(file.path.clone(), Self::commit_file_status(file))
@@ -280,9 +384,9 @@ impl ChangedFileEntry {
         commit_sha: SharedString,
         repository: WeakEntity<Repository>,
         workspace: WeakEntity<Workspace>,
-        _cx: &App,
+        query: &ChangedFilesQuery,
     ) -> AnyElement {
-        self.row(ix, depth, directory_label)
+        self.row(ix, depth, directory_label, query)
             .on_click({
                 let entry = self.clone();
                 move |_, window, cx| {
@@ -292,9 +396,16 @@ impl ChangedFileEntry {
             .into_any_element()
     }
 
-    fn row(&self, ix: usize, depth: usize, directory_label: Option<SharedString>) -> ListItem {
+    fn row(
+        &self,
+        ix: usize,
+        depth: usize,
+        directory_label: Option<SharedString>,
+        query: &ChangedFilesQuery,
+    ) -> ListItem {
         let file_name = self.file_name.clone();
         let dir_path = self.dir_path.clone();
+        let path = self.repo_path.as_unix_str();
 
         ListItem::new(("changed-file", ix))
             .spacing(ListItemSpacing::Sparse)
@@ -302,14 +413,18 @@ impl ChangedFileEntry {
             .indent_step_size(px(TREE_INDENT))
             .start_slot(git_status_icon(self.status))
             .child(
-                Label::new(file_name.clone())
-                    .size(LabelSize::Small)
+                query
+                    .label(
+                        file_name.clone(),
+                        path,
+                        path.len().saturating_sub(file_name.len()),
+                    )
                     .truncate(),
             )
             .when_some(directory_label, |this, directory_label| {
                 this.child(
-                    Label::new(directory_label)
-                        .size(LabelSize::Small)
+                    query
+                        .label(directory_label, path, 0)
                         .color(Color::Muted)
                         .truncate_start(),
                 )
@@ -372,7 +487,13 @@ struct ChangedFileDirectoryEntry {
 }
 
 impl ChangedFileDirectoryEntry {
-    fn render(&self, ix: usize, git_graph: WeakEntity<GitGraph>, cx: &App) -> AnyElement {
+    fn render(
+        &self,
+        ix: usize,
+        git_graph: WeakEntity<GitGraph>,
+        query: &ChangedFilesQuery,
+        cx: &App,
+    ) -> AnyElement {
         let path = self.path.clone();
         let expanded = self.expanded;
         let folder_icon = FileIcons::get_folder_icon(expanded, path.as_std_path(), cx)
@@ -396,8 +517,12 @@ impl ChangedFileDirectoryEntry {
             .indent_step_size(px(TREE_INDENT))
             .start_slot(folder_icon)
             .child(
-                Label::new(self.name.clone())
-                    .size(LabelSize::Small)
+                query
+                    .label(
+                        self.name.clone(),
+                        path.as_unix_str(),
+                        path.as_unix_str().len().saturating_sub(self.name.len()),
+                    )
                     .color(Color::Muted)
                     .truncate(),
             )
@@ -405,15 +530,17 @@ impl ChangedFileDirectoryEntry {
                 let name = self.name.clone();
                 move |_, cx| Tooltip::with_meta(t!("Toggle Folder"), None, name.clone(), cx)
             })
-            .on_click(move |_, _, cx| {
-                git_graph
-                    .update(cx, |git_graph, cx| {
-                        git_graph
-                            .changed_files_expanded_dirs
-                            .insert(path.clone(), !expanded);
-                        cx.notify();
-                    })
-                    .ok();
+            .when(query.is_empty(), |row| {
+                row.on_click(move |_, _, cx| {
+                    git_graph
+                        .update(cx, |git_graph, cx| {
+                            git_graph
+                                .changed_files_expanded_dirs
+                                .insert(path.clone(), !expanded);
+                            cx.notify();
+                        })
+                        .ok();
+                })
             })
             .into_any_element()
     }
@@ -1763,6 +1890,7 @@ pub struct GitGraph {
     commit_details_split_state: Entity<SplitState>,
     repo_id: RepositoryId,
     changed_files_scroll_handle: UniformListScrollHandle,
+    changed_files_search: Entity<Editor>,
     changed_files_view_mode: ChangedFilesViewMode,
     changed_files_expanded_dirs: HashMap<RepoPath, bool>,
     pending_select_sha: Option<Oid>,
@@ -2022,6 +2150,10 @@ impl GitGraph {
             commit_details_split_state: cx.new(|_cx| SplitState::new()),
             repo_id,
             changed_files_scroll_handle: UniformListScrollHandle::new(),
+            changed_files_search: new_changed_files_search(window, cx, |this| {
+                this.changed_files_scroll_handle
+                    .scroll_to_item(0, ScrollStrategy::Top);
+            }),
             changed_files_view_mode: ChangedFilesViewMode::default(),
             changed_files_expanded_dirs: HashMap::default(),
             pending_select_sha: None,
@@ -3305,14 +3437,18 @@ impl GitGraph {
             }))
     }
 
-    fn commit_range_tree(&self) -> Vec<ChangedFileTreeEntry> {
-        build_changed_file_tree_entries(
-            self.commit_range_files
-                .iter()
-                .map(|file| file.entry.clone())
-                .collect(),
-            &self.changed_files_expanded_dirs,
-        )
+    fn changed_files_tree(
+        &self,
+        entries: Vec<ChangedFileEntry>,
+        query: &ChangedFilesQuery,
+    ) -> Vec<ChangedFileTreeEntry> {
+        let expanded = HashMap::default();
+        let expanded = if query.is_empty() {
+            &self.changed_files_expanded_dirs
+        } else {
+            &expanded
+        };
+        build_changed_file_tree_entries(entries, expanded)
     }
 
     fn render_commit_range_panel(
@@ -3321,13 +3457,30 @@ impl GitGraph {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let tree = self
-            .changed_files_view_mode
-            .is_tree()
-            .then(|| Rc::new(self.commit_range_tree()));
+        let query = ChangedFilesQuery::read(&self.changed_files_search, cx);
+        let matching_files = self
+            .commit_range_files
+            .iter()
+            .enumerate()
+            .filter_map(|(index, file)| {
+                query
+                    .matches(file.entry.repo_path.as_unix_str())
+                    .then_some(index)
+            })
+            .collect::<Vec<_>>();
+        let tree = self.changed_files_view_mode.is_tree().then(|| {
+            let entries = matching_files
+                .iter()
+                .filter_map(|&index| self.commit_range_files.get(index))
+                .map(|file| file.entry.clone())
+                .collect();
+            Rc::new(self.changed_files_tree(entries, &query))
+        });
         let count_rows = tree
             .as_ref()
-            .map_or(self.commit_range_files.len(), |tree| tree.len());
+            .map_or(matching_files.len(), |tree| tree.len());
+        let no_matches =
+            !query.is_empty() && matching_files.is_empty() && !self.commit_range_files.is_empty();
         let indent_tree = tree.clone();
 
         v_flex()
@@ -3348,6 +3501,8 @@ impl GitGraph {
                 }),
             ))
             .child(Divider::horizontal())
+            .child(changed_files_search_bar(&self.changed_files_search, cx))
+            .when(no_matches, |panel| panel.child(query.no_matches()))
             .when(self._commit_diff_task.is_some(), |panel| {
                 panel.child(Label::new(t!("Loading…")).color(Color::Muted).mx_2())
             })
@@ -3387,6 +3542,8 @@ impl GitGraph {
                                 this.render_commit_range_rows(
                                     rows,
                                     tree.as_deref().map(Vec::as_slice),
+                                    &matching_files,
+                                    &query,
                                     cx,
                                 )
                             }),
@@ -3419,6 +3576,8 @@ impl GitGraph {
         &mut self,
         rows: Range<usize>,
         tree: Option<&[ChangedFileTreeEntry]>,
+        matching_files: &[usize],
+        query: &ChangedFilesQuery,
         cx: &Context<Self>,
     ) -> Vec<AnyElement> {
         let Some(repository) = self.get_repository(cx) else {
@@ -3428,7 +3587,7 @@ impl GitGraph {
             let (file, depth, directory) = if let Some(tree) = tree {
                 match tree.get(index)? {
                     ChangedFileTreeEntry::Directory(directory) => {
-                        return Some(directory.render(index, cx.weak_entity(), cx));
+                        return Some(directory.render(index, cx.weak_entity(), query, cx));
                     }
                     ChangedFileTreeEntry::File(leaf) => {
                         let file_index = self
@@ -3441,7 +3600,7 @@ impl GitGraph {
                     }
                 }
             } else {
-                let file = self.commit_range_files.get(index)?;
+                let file = self.commit_range_files.get(*matching_files.get(index)?)?;
                 let directory =
                     (!file.entry.dir_path.is_empty()).then(|| file.entry.dir_path.clone());
                 (file, 0, directory)
@@ -3459,10 +3618,10 @@ impl GitGraph {
                     newest.to_string().into(),
                     repository,
                     workspace,
-                    cx,
+                    query,
                 ));
             }
-            let row = entry.row(index, depth, directory).on_click({
+            let row = entry.row(index, depth, directory, query).on_click({
                 let path = entry.repo_path.clone();
                 let repository = repository.clone();
                 let workspace = workspace.clone();
@@ -3600,11 +3759,16 @@ impl GitGraph {
         let (total_lines_added, total_lines_removed) =
             self.selected_commit_diff_stats.unwrap_or((0, 0));
 
+        let query = ChangedFilesQuery::read(&self.changed_files_search, cx);
         let changed_file_entries: Vec<ChangedFileEntry> = self
             .selected_commit_diff
             .as_ref()
             .map(|diff| {
-                let mut files = diff.files.iter().collect::<Vec<_>>();
+                let mut files = diff
+                    .files
+                    .iter()
+                    .filter(|file| query.matches(file.path.as_unix_str()))
+                    .collect::<Vec<_>>();
                 if !self.changed_files_view_mode.is_tree() {
                     files.sort_by_key(|file| file.status());
                 }
@@ -3617,10 +3781,7 @@ impl GitGraph {
         let changed_file_entries = Rc::new(changed_file_entries);
         let tree_entries: Rc<Vec<ChangedFileTreeEntry>> = if self.changed_files_view_mode.is_tree()
         {
-            Rc::new(build_changed_file_tree_entries(
-                changed_file_entries.as_ref().clone(),
-                &self.changed_files_expanded_dirs,
-            ))
+            Rc::new(self.changed_files_tree(changed_file_entries.as_ref().clone(), &query))
         } else {
             Rc::default()
         };
@@ -3849,6 +4010,11 @@ impl GitGraph {
                                 total_lines_removed,
                             )),
                     )
+                    .child(changed_files_search_bar(&self.changed_files_search, cx))
+                    .when(
+                        changed_files_count > 0 && changed_file_entries.is_empty(),
+                        |panel| panel.child(query.no_matches()),
+                    )
                     .child(
                         div()
                             .id("changed-files-container")
@@ -3877,7 +4043,12 @@ impl GitGraph {
                                                 if is_tree_view {
                                                     match &tree_entries[ix] {
                                                         ChangedFileTreeEntry::Directory(entry) => {
-                                                            entry.render(ix, git_graph.clone(), cx)
+                                                            entry.render(
+                                                                ix,
+                                                                git_graph.clone(),
+                                                                &query,
+                                                                cx,
+                                                            )
                                                         }
                                                         ChangedFileTreeEntry::File(entry) => {
                                                             entry.entry.render(
@@ -3887,7 +4058,7 @@ impl GitGraph {
                                                                 commit_sha.clone(),
                                                                 repository.clone(),
                                                                 workspace.clone(),
-                                                                cx,
+                                                                &query,
                                                             )
                                                         }
                                                     }
@@ -3903,7 +4074,7 @@ impl GitGraph {
                                                         commit_sha.clone(),
                                                         repository.clone(),
                                                         workspace.clone(),
-                                                        cx,
+                                                        &query,
                                                     )
                                                 }
                                             })
@@ -4685,6 +4856,10 @@ impl Render for GitGraph {
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 if !event.keystroke.modifiers.shift
                     || this.search_state.editor.focus_handle(cx).is_focused(window)
+                    || this
+                        .changed_files_search
+                        .focus_handle(cx)
+                        .is_focused(window)
                 {
                     return;
                 }
@@ -8129,8 +8304,18 @@ mod tests {
             );
         });
         git_graph.update_in(cx, |graph, window, cx| {
+            let tree = |graph: &GitGraph, query: &ChangedFilesQuery| {
+                let entries = graph
+                    .commit_range_files
+                    .iter()
+                    .filter(|file| query.matches(file.entry.repo_path.as_unix_str()))
+                    .map(|file| file.entry.clone())
+                    .collect();
+                graph.changed_files_tree(entries, query)
+            };
+            let empty_query = ChangedFilesQuery::default();
             assert!(matches!(
-                graph.commit_range_tree().as_slice(),
+                tree(graph, &empty_query).as_slice(),
                 [ChangedFileTreeEntry::Directory(directory), ChangedFileTreeEntry::File(file)]
                     if directory.name.as_ref() == "src" && file.depth == 1
             ));
@@ -8138,9 +8323,25 @@ mod tests {
                 .changed_files_expanded_dirs
                 .insert(RepoPath::new("src").unwrap(), false);
             assert!(matches!(
-                graph.commit_range_tree().as_slice(),
+                tree(graph, &empty_query).as_slice(),
                 [ChangedFileTreeEntry::Directory(directory)] if !directory.expanded
             ));
+            graph
+                .changed_files_search
+                .update(cx, |editor, cx| editor.set_text("SRC/FiLe", window, cx));
+            let query = ChangedFilesQuery::read(&graph.changed_files_search, cx);
+            assert!(matches!(
+                tree(graph, &query).as_slice(),
+                [ChangedFileTreeEntry::Directory(directory), ChangedFileTreeEntry::File(file)]
+                    if directory.expanded && file.entry.file_name.as_ref() == "file.txt"
+            ));
+            assert_eq!(
+                query
+                    .label("file.txt".into(), "src/file.txt", 4)
+                    .highlight_indices(),
+                &[0, 1, 2, 3]
+            );
+            assert!(!query.matches("src/other.txt"));
             graph.toggle_changed_files_view(&ToggleChangedFilesView, window, cx);
             assert!(!graph.changed_files_view_mode.is_tree());
             assert!(graph.selected_rows().iter().eq([0, 2]));
