@@ -330,6 +330,15 @@ enum ChangedFileTreeEntry {
     File(ChangedFileTreeStatusEntry),
 }
 
+impl ChangedFileTreeEntry {
+    fn depth(&self) -> usize {
+        match self {
+            Self::Directory(entry) => entry.depth,
+            Self::File(entry) => entry.depth,
+        }
+    }
+}
+
 struct ChangedFileTreeStatusEntry {
     entry: ChangedFileEntry,
     depth: usize,
@@ -1689,6 +1698,7 @@ impl SelectedCommitRows {
 
 pub fn commit_range_header(
     count: usize,
+    view_toggle: IconButton,
     close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     h_flex()
@@ -1698,10 +1708,12 @@ pub fn commit_range_header(
         .p_2()
         .child(Label::new(t!("{count} Commits", count = count)))
         .child(
-            IconButton::new("close-commit-range", IconName::Close)
-                .icon_size(IconSize::Small)
-                .tooltip(Tooltip::text(t!("Close")))
-                .on_click(close),
+            h_flex().gap_1().child(view_toggle).child(
+                IconButton::new("close-commit-range", IconName::Close)
+                    .icon_size(IconSize::Small)
+                    .tooltip(Tooltip::text(t!("Close")))
+                    .on_click(close),
+            ),
         )
 }
 
@@ -3259,12 +3271,47 @@ impl GitGraph {
             .into_any_element()
     }
 
+    fn changed_files_view_toggle(&self, cx: &Context<Self>) -> IconButton {
+        let is_tree = self.changed_files_view_mode.is_tree();
+        let tooltip = if is_tree {
+            t!("Show Flat View")
+        } else {
+            t!("Show Tree View")
+        };
+        IconButton::new("toggle-changed-files-view", IconName::ListTree)
+            .icon_size(IconSize::Small)
+            .toggle_state(is_tree)
+            .tooltip(move |_, cx| Tooltip::for_action(tooltip.clone(), &ToggleChangedFilesView, cx))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_changed_files_view(&ToggleChangedFilesView, window, cx);
+            }))
+    }
+
+    fn commit_range_tree(&self) -> Vec<ChangedFileTreeEntry> {
+        build_changed_file_tree_entries(
+            self.commit_range_files
+                .iter()
+                .map(|file| file.entry.clone())
+                .collect(),
+            &self.changed_files_expanded_dirs,
+        )
+    }
+
     fn render_commit_range_panel(
         &self,
         count: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let tree = self
+            .changed_files_view_mode
+            .is_tree()
+            .then(|| Rc::new(self.commit_range_tree()));
+        let count_rows = tree
+            .as_ref()
+            .map_or(self.commit_range_files.len(), |tree| tree.len());
+        let indent_tree = tree.clone();
+
         v_flex()
             .min_w(px(300.))
             .h_full()
@@ -3274,6 +3321,7 @@ impl GitGraph {
             ))
             .child(commit_range_header(
                 count,
+                self.changed_files_view_toggle(cx),
                 cx.listener(|this, _, window, cx| {
                     this.cancel(&Cancel, window, cx);
                 }),
@@ -3313,9 +3361,31 @@ impl GitGraph {
                     .child(
                         uniform_list(
                             "git-commit-range-files",
-                            self.commit_range_files.len(),
-                            cx.processor(Self::render_commit_range_rows),
+                            count_rows,
+                            cx.processor(move |this, rows, _, cx| {
+                                this.render_commit_range_rows(
+                                    rows,
+                                    tree.as_deref().map(Vec::as_slice),
+                                    cx,
+                                )
+                            }),
                         )
+                        .when_some(indent_tree, |list, tree| {
+                            list.with_decoration(
+                                ui::indent_guides(px(TREE_INDENT), IndentGuideColors::panel(cx))
+                                    .with_left_offset(
+                                        ui::LIST_ITEM_INDENT_GUIDE_LEFT_OFFSET - px(2.),
+                                    )
+                                    .with_compute_indents_fn(cx.entity(), move |_, range, _, _| {
+                                        range
+                                            .map(|index| {
+                                                tree.get(index)
+                                                    .map_or(0, ChangedFileTreeEntry::depth)
+                                            })
+                                            .collect()
+                                    }),
+                            )
+                        })
                         .size_full()
                         .track_scroll(&self.changed_files_scroll_handle),
                     )
@@ -3327,24 +3397,43 @@ impl GitGraph {
     fn render_commit_range_rows(
         &mut self,
         rows: Range<usize>,
-        _: &mut Window,
-        cx: &mut Context<Self>,
+        tree: Option<&[ChangedFileTreeEntry]>,
+        cx: &Context<Self>,
     ) -> Vec<AnyElement> {
         let Some(repository) = self.get_repository(cx) else {
             return Vec::new();
         };
         rows.filter_map(|index| {
-            let file = self.commit_range_files.get(index)?;
+            let (file, depth, directory) = if let Some(tree) = tree {
+                match tree.get(index)? {
+                    ChangedFileTreeEntry::Directory(directory) => {
+                        return Some(directory.render(index, cx.weak_entity(), cx));
+                    }
+                    ChangedFileTreeEntry::File(leaf) => {
+                        let file_index = self
+                            .commit_range_files
+                            .binary_search_by(|file| {
+                                file.entry.repo_path.cmp(&leaf.entry.repo_path)
+                            })
+                            .ok()?;
+                        (self.commit_range_files.get(file_index)?, leaf.depth, None)
+                    }
+                }
+            } else {
+                let file = self.commit_range_files.get(index)?;
+                let directory =
+                    (!file.entry.dir_path.is_empty()).then(|| file.entry.dir_path.clone());
+                (file, 0, directory)
+            };
             let newest = file.changes.first()?.sha;
             let oldest = file.changes.last()?.sha;
             let entry = &file.entry;
-            let directory = (!entry.dir_path.is_empty()).then(|| entry.dir_path.clone());
             let repository = repository.downgrade();
             let workspace = self.workspace.clone();
             if oldest == newest {
                 return Some(entry.render(
                     index,
-                    0,
+                    depth,
                     directory,
                     newest.to_string().into(),
                     repository,
@@ -3352,7 +3441,7 @@ impl GitGraph {
                     cx,
                 ));
             }
-            let row = entry.row(index, 0, directory).on_click({
+            let row = entry.row(index, depth, directory).on_click({
                 let path = entry.repo_path.clone();
                 let repository = repository.clone();
                 let workspace = workspace.clone();
@@ -3516,23 +3605,7 @@ impl GitGraph {
         };
 
         let is_tree_view = self.changed_files_view_mode.is_tree();
-        let view_toggle = IconButton::new("toggle-changed-files-view", IconName::ListTree)
-            .icon_size(IconSize::Small)
-            .toggle_state(self.changed_files_view_mode.is_tree())
-            .tooltip({
-                let tooltip = if is_tree_view {
-                    t!("Show Flat View")
-                } else {
-                    t!("Show Tree View")
-                };
-                move |_, cx| Tooltip::for_action(tooltip.clone(), &ToggleChangedFilesView, cx)
-            })
-            .on_click(cx.listener(|this, _, _window, cx| {
-                this.changed_files_view_mode = this.changed_files_view_mode.toggled();
-                this.changed_files_scroll_handle
-                    .scroll_to_item(0, ScrollStrategy::Top);
-                cx.notify();
-            }));
+        let view_toggle = self.changed_files_view_toggle(cx);
 
         v_flex()
             .min_w(px(300.))
@@ -3829,14 +3902,10 @@ impl GitGraph {
                                             cx.entity(),
                                             move |_, range, _window, _cx| {
                                                 range
-                                                    .map(|ix| match indent_tree_entries.get(ix) {
-                                                        Some(ChangedFileTreeEntry::Directory(
-                                                            entry,
-                                                        )) => entry.depth,
-                                                        Some(ChangedFileTreeEntry::File(entry)) => {
-                                                            entry.depth
-                                                        }
-                                                        None => 0,
+                                                    .map(|ix| {
+                                                        indent_tree_entries
+                                                            .get(ix)
+                                                            .map_or(0, ChangedFileTreeEntry::depth)
                                                     })
                                                     .collect()
                                             },
@@ -7812,7 +7881,7 @@ mod tests {
             Path::new("/project"),
             serde_json::json!({
                 ".git": {},
-                "file.txt": "content",
+                "src": { "file.txt": "content" },
             }),
         )
         .await;
@@ -7821,7 +7890,7 @@ mod tests {
         let commits = generate_random_commit_dag(&mut rng, 10, false);
         fs.set_head_and_index_for_repo(
             Path::new("/project/.git"),
-            &[("file.txt", "content".into())],
+            &[("src/file.txt", "content".into())],
         );
         fs.set_graph_commits(Path::new("/project/.git"), commits);
 
@@ -7995,7 +8064,7 @@ mod tests {
             assert!(graph.selected_rows().iter().eq([0, 1, 2]));
             assert_eq!(graph.commit_range_files.len(), 1);
             let file = &graph.commit_range_files[0];
-            assert_eq!(file.entry.repo_path.as_unix_str(), "file.txt");
+            assert_eq!(file.entry.repo_path.as_unix_str(), "src/file.txt");
             assert!(
                 file.changes
                     .iter()
@@ -8037,6 +8106,24 @@ mod tests {
                     .map(|change| change.sha)
                     .eq([0, 2].map(|index| graph.graph_data.commits[index].data.sha))
             );
+        });
+        git_graph.update_in(cx, |graph, window, cx| {
+            assert!(matches!(
+                graph.commit_range_tree().as_slice(),
+                [ChangedFileTreeEntry::Directory(directory), ChangedFileTreeEntry::File(file)]
+                    if directory.name.as_ref() == "src" && file.depth == 1
+            ));
+            graph
+                .changed_files_expanded_dirs
+                .insert(RepoPath::new("src").unwrap(), false);
+            assert!(matches!(
+                graph.commit_range_tree().as_slice(),
+                [ChangedFileTreeEntry::Directory(directory)] if !directory.expanded
+            ));
+            graph.toggle_changed_files_view(&ToggleChangedFilesView, window, cx);
+            assert!(!graph.changed_files_view_mode.is_tree());
+            assert!(graph.selected_rows().iter().eq([0, 2]));
+            assert_eq!(graph.commit_range_files.len(), 1);
         });
         git_graph.update_in(cx, |graph, window, cx| {
             graph.handle_entry_click(2, &click, ScrollStrategy::Nearest, None, window, cx);

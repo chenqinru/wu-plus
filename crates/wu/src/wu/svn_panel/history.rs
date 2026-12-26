@@ -338,6 +338,27 @@ mod tests {
             assert!(log.selected_rows().iter().eq([0, 2]));
             assert_eq!(log.commit_range_files.len(), 1);
             assert_eq!(log.commit_range_files[0].revisions, [12, 5]);
+            let tree =
+                |log: &LogView| log.path_tree(log.commit_range_files.iter().map(|file| &file.path));
+            assert!(matches!(
+                tree(log).as_slice(),
+                [
+                    LogTreeRow::Directory { depth: 0, .. },
+                    LogTreeRow::File { index: 0, depth: 1 }
+                ]
+            ));
+            log.collapsed_paths.insert("/project".into());
+            assert_eq!(
+                tree(log),
+                [LogTreeRow::Directory {
+                    path: "/project".into(),
+                    depth: 0
+                }]
+            );
+            log.toggle_file_view(cx);
+            assert!(!log.tree_view);
+            assert!(log.selected_rows().iter().eq([0, 2]));
+            assert_eq!(log.commit_range_files[0].revisions, [12, 5]);
             log.select_row(0, false, window, cx);
             assert!(log.selected_rows().iter().eq([0]));
             log.click_row(0, &click, window, cx);
@@ -2118,12 +2139,39 @@ impl LogView {
         cx.stop_propagation();
     }
 
+    fn toggle_file_view(&mut self, cx: &mut Context<Self>) {
+        self.tree_view = !self.tree_view;
+        self.details_scroll.set_offset(gpui::point(px(0.), px(0.)));
+        self.range_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        cx.notify();
+    }
+
+    fn file_view_toggle(&self, cx: &Context<Self>) -> IconButton {
+        IconButton::new("svn-log-toggle-files-view", IconName::ListTree)
+            .icon_size(IconSize::Small)
+            .toggle_state(self.tree_view)
+            .tooltip(Tooltip::text(if self.tree_view {
+                t!("Show Flat View")
+            } else {
+                t!("Show Tree View")
+            }))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.toggle_file_view(cx);
+            }))
+    }
+
     fn commit_range_details(
         &self,
         count: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let tree = self
+            .tree_view
+            .then(|| self.path_tree(self.commit_range_files.iter().map(|file| &file.path)));
+        let count_rows = tree
+            .as_ref()
+            .map_or(self.commit_range_files.len(), Vec::len);
         v_flex()
             .min_w_0()
             .size_full()
@@ -2131,6 +2179,7 @@ impl LogView {
             .border_color(cx.theme().colors().border_variant)
             .child(git_ui::git_graph::commit_range_header(
                 count,
+                self.file_view_toggle(cx),
                 cx.listener(|this, _, _, cx| {
                     this.close_details(cx);
                 }),
@@ -2151,8 +2200,10 @@ impl LogView {
                     .child(
                         uniform_list(
                             "svn-log-commit-range-files",
-                            self.commit_range_files.len(),
-                            cx.processor(Self::commit_range_file_rows),
+                            count_rows,
+                            cx.processor(move |this, rows, _, cx| {
+                                this.commit_range_file_rows(rows, tree.as_deref(), cx)
+                            }),
                         )
                         .size_full()
                         .track_scroll(&self.range_scroll),
@@ -2163,20 +2214,31 @@ impl LogView {
     }
 
     fn commit_range_file_rows(
-        &mut self,
+        &self,
         rows: Range<usize>,
-        _: &mut Window,
+        tree: Option<&[LogTreeRow]>,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         rows.filter_map(|index| {
-            let file = self.commit_range_files.get(index)?;
+            let (file_index, depth) = if let Some(tree) = tree {
+                match tree.get(index)? {
+                    LogTreeRow::Directory { path, depth } => {
+                        return Some(self.directory_row(path, *depth, cx));
+                    }
+                    LogTreeRow::File { index, depth } => (*index, *depth),
+                }
+            } else {
+                (index, 0)
+            };
+            let flat = tree.is_none();
+            let file = self.commit_range_files.get(file_index)?;
             if let [revision] = file.revisions.as_slice() {
-                return Some(self.changed_path_row(&file.path, 0, true, *revision, cx));
+                return Some(self.changed_path_row(&file.path, depth, flat, *revision, cx));
             }
             let panel = self.panel.clone();
             let root = self.root.clone();
             let row =
-                Self::changed_path_item(("svn-range-file", index).into(), &file.path, 0, true)
+                Self::changed_path_item(("svn-range-file", index).into(), &file.path, depth, flat)
                     .on_click({
                         let panel = panel.clone();
                         let root = root.clone();
@@ -2327,21 +2389,7 @@ impl LogView {
                                 .color(Color::Muted),
                             )
                             .child(ui::Divider::vertical())
-                            .child(
-                                IconButton::new("svn-log-toggle-files-view", IconName::ListTree)
-                                    .icon_size(IconSize::Small)
-                                    .toggle_state(self.tree_view)
-                                    .tooltip(Tooltip::text(if self.tree_view {
-                                        t!("Show Flat View")
-                                    } else {
-                                        t!("Show Tree View")
-                                    }))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.tree_view = !this.tree_view;
-                                        this.details_scroll.set_offset(gpui::point(px(0.), px(0.)));
-                                        cx.notify();
-                                    })),
-                            ),
+                            .child(self.file_view_toggle(cx)),
                     )
                     .when_some(self.cached_stats(revision).flatten(), |row, stats| {
                         row.child(ui::DiffStat::new(
@@ -2411,80 +2459,74 @@ impl LogView {
     }
 
     fn changed_paths(&self, entry: &Revision, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let mut rows = Vec::new();
         if self.tree_view {
-            let mut tree = LogDirectory::default();
-            for change in &entry.paths {
-                tree.insert(change);
-            }
-            self.render_directory(&tree, "", 0, entry.revision, &mut rows, cx);
+            self.path_tree(entry.paths.iter())
+                .into_iter()
+                .filter_map(|row| match row {
+                    LogTreeRow::Directory { path, depth } => {
+                        Some(self.directory_row(&path, depth, cx))
+                    }
+                    LogTreeRow::File { index, depth } => Some(self.changed_path_row(
+                        entry.paths.get(index)?,
+                        depth,
+                        false,
+                        entry.revision,
+                        cx,
+                    )),
+                })
+                .collect()
         } else {
-            rows.extend(
-                entry
-                    .paths
-                    .iter()
-                    .map(|path| self.changed_path_row(path, 0, true, entry.revision, cx)),
-            );
+            entry
+                .paths
+                .iter()
+                .map(|path| self.changed_path_row(path, 0, true, entry.revision, cx))
+                .collect()
         }
+    }
+
+    fn path_tree<'a>(&self, paths: impl Iterator<Item = &'a ChangedPath>) -> Vec<LogTreeRow> {
+        let mut tree = LogDirectory::default();
+        for (index, path) in paths.enumerate() {
+            tree.insert(path, index);
+        }
+        let mut rows = Vec::new();
+        tree.flatten("", 0, &self.collapsed_paths, &mut rows);
         rows
     }
 
-    fn render_directory(
-        &self,
-        directory: &LogDirectory<'_>,
-        prefix: &str,
-        depth: usize,
-        revision: u64,
-        rows: &mut Vec<AnyElement>,
-        cx: &mut Context<Self>,
-    ) {
-        for (name, directory) in &directory.children {
-            let path = format!("{prefix}/{name}");
-            let expanded = !self.collapsed_paths.contains(&path);
-            rows.push(
-                ui::ListItem::new(format!("svn-log-directory-{path}"))
-                    .spacing(ui::ListItemSpacing::Sparse)
-                    .indent_level(depth)
-                    .indent_step_size(px(20.))
-                    .start_slot(
-                        Icon::new(if expanded {
-                            IconName::FolderOpen
-                        } else {
-                            IconName::Folder
-                        })
-                        .size(IconSize::Small)
-                        .color(Color::Muted),
-                    )
-                    .child(
-                        Label::new((*name).to_owned())
-                            .size(LabelSize::Small)
-                            .color(Color::Muted)
-                            .truncate(),
-                    )
-                    .tooltip(Tooltip::text(path.clone()))
-                    .on_click(cx.listener({
-                        let path = path.clone();
-                        move |this, _, _, cx| {
-                            if expanded {
-                                this.collapsed_paths.insert(path.clone());
-                            } else {
-                                this.collapsed_paths.remove(&path);
-                            }
-                            cx.notify();
-                        }
-                    }))
-                    .into_any_element(),
-            );
-            if expanded {
-                self.render_directory(directory, &path, depth + 1, revision, rows, cx);
-            }
-        }
-        rows.extend(
-            directory
-                .files
-                .values()
-                .map(|path| self.changed_path_row(path, depth, false, revision, cx)),
-        );
+    fn directory_row(&self, path: &str, depth: usize, cx: &mut Context<Self>) -> AnyElement {
+        let expanded = !self.collapsed_paths.contains(path);
+        let name = path.rsplit('/').next().unwrap_or(path);
+        let path = path.to_owned();
+        ui::ListItem::new(format!("svn-log-directory-{path}"))
+            .spacing(ui::ListItemSpacing::Sparse)
+            .indent_level(depth)
+            .indent_step_size(px(20.))
+            .start_slot(
+                Icon::new(if expanded {
+                    IconName::FolderOpen
+                } else {
+                    IconName::Folder
+                })
+                .size(IconSize::Small)
+                .color(Color::Muted),
+            )
+            .child(
+                Label::new(name.to_owned())
+                    .size(LabelSize::Small)
+                    .color(Color::Muted)
+                    .truncate(),
+            )
+            .tooltip(Tooltip::text(path.clone()))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if expanded {
+                    this.collapsed_paths.insert(path.clone());
+                } else {
+                    this.collapsed_paths.remove(&path);
+                }
+                cx.notify();
+            }))
+            .into_any_element()
     }
 
     fn changed_path_row(
@@ -2726,14 +2768,20 @@ impl Drop for LogView {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum LogTreeRow {
+    Directory { path: String, depth: usize },
+    File { index: usize, depth: usize },
+}
+
 #[derive(Default)]
 struct LogDirectory<'a> {
     children: BTreeMap<&'a str, LogDirectory<'a>>,
-    files: BTreeMap<&'a str, &'a ChangedPath>,
+    files: BTreeMap<&'a str, usize>,
 }
 
 impl<'a> LogDirectory<'a> {
-    fn insert(&mut self, change: &'a ChangedPath) {
+    fn insert(&mut self, change: &'a ChangedPath, index: usize) {
         let path = change.path.trim_matches('/');
         let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
         if name.is_empty() {
@@ -2746,8 +2794,33 @@ impl<'a> LogDirectory<'a> {
         if change.kind == "dir" {
             node.children.entry(name).or_default();
         } else {
-            node.files.insert(name, change);
+            node.files.insert(name, index);
         }
+    }
+
+    fn flatten(
+        &self,
+        prefix: &str,
+        depth: usize,
+        collapsed: &BTreeSet<String>,
+        rows: &mut Vec<LogTreeRow>,
+    ) {
+        for (name, directory) in &self.children {
+            let path = format!("{prefix}/{name}");
+            let expanded = !collapsed.contains(&path);
+            rows.push(LogTreeRow::Directory {
+                path: path.clone(),
+                depth,
+            });
+            if expanded {
+                directory.flatten(&path, depth + 1, collapsed, rows);
+            }
+        }
+        rows.extend(
+            self.files
+                .values()
+                .map(|&index| LogTreeRow::File { index, depth }),
+        );
     }
 }
 
