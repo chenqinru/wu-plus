@@ -182,7 +182,10 @@ fn render_project_tab(
         .child(
             h_flex()
                 .gap_1()
-                .child(project_tab_icon(&key, cx))
+                .child(
+                    project_tab_icon(&key, cx)
+                        .opacity(recent_projects::INACTIVE_PROJECT_ICON_OPACITY),
+                )
                 .child(
                     Label::new(project_group_name(&key))
                         .size(LabelSize::Small)

@@ -6,7 +6,6 @@ pub mod sidebar_recent_projects;
 mod ssh_config;
 
 use std::{
-    hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -1998,44 +1997,45 @@ impl PickerDelegate for RecentProjectsDelegate {
     }
 }
 
+// Both palettes keep white initials legible at the opacity used by inactive tabs.
+pub const INACTIVE_PROJECT_ICON_OPACITY: f32 = 0.92;
+
+const LIGHT_PROJECT_ICON_GRADIENTS: [[u32; 2]; 8] = [
+    [0x335DB4, 0x294D99],
+    [0x554FCD, 0x453EBB],
+    [0x873DBA, 0x72379D],
+    [0xB13254, 0x932C48],
+    [0xD45D3B, 0xB84628],
+    [0xB4751E, 0xAD6B14],
+    [0x276C4D, 0x1D533A],
+    [0x216974, 0x185059],
+];
+const DARK_PROJECT_ICON_GRADIENTS: [[u32; 2]; LIGHT_PROJECT_ICON_GRADIENTS.len()] = [
+    [0x395DA8, 0x2F4E90],
+    [0x534EB0, 0x433E94],
+    [0x75449C, 0x613780],
+    [0x983B54, 0x7E2F45],
+    [0xC65B3C, 0xA84428],
+    [0xBD7D26, 0x9C6317],
+    [0x2B654B, 0x21543D],
+    [0x28646E, 0x20515A],
+];
+
 pub fn project_icon(
     paths: &PathList,
     remote: Option<&RemoteConnectionOptions>,
     size: Pixels,
     cx: &App,
 ) -> Div {
-    // Default light and dark pairs from JetBrains IntelliJ Community's ProjectIconPalette.
-    const LIGHT_GRADIENTS: [[u32; 2]; 9] = [
-        [0xDB3D3C, 0xFF8E42],
-        [0xF57236, 0xFCBA3F],
-        [0x2BC8BB, 0x36EBAE],
-        [0x359AF2, 0x57DBFF],
-        [0x8379FB, 0x85A8FF],
-        [0x7E54B5, 0x9486FF],
-        [0xD63CC8, 0xF582B9],
-        [0x954294, 0xC87DFF],
-        [0xE75371, 0xFF78B5],
-    ];
-    const DARK_GRADIENTS: [[u32; 2]; 9] = [
-        [0xCE443C, 0xE77E41],
-        [0xE27237, 0xE8A83E],
-        [0x2DBCAD, 0x35D6A4],
-        [0x3895E1, 0x51C5EA],
-        [0x7B75E8, 0x7D99EB],
-        [0x7854AD, 0x897AE6],
-        [0x8F4593, 0xB572E3],
-        [0xC840B9, 0xE074AE],
-        [0xD75370, 0xE96FA3],
-    ];
-    let mut hasher = DefaultHasher::new();
-    paths.hash(&mut hasher);
-    remote.map(remote_connection_identity).hash(&mut hasher);
     let gradients = if cx.theme().appearance().is_light() {
-        &LIGHT_GRADIENTS
+        &LIGHT_PROJECT_ICON_GRADIENTS
     } else {
-        &DARK_GRADIENTS
+        &DARK_PROJECT_ICON_GRADIENTS
     };
-    let [top_right, bottom_left] = gradients[(hasher.finish() % gradients.len() as u64) as usize];
+    let hash = project_icon_hash(paths, remote);
+    // Fold in higher bits so palette selection does not depend on just the lowest three bits.
+    let [top_left, bottom_right] =
+        gradients[((hash ^ (hash >> 32)) % gradients.len() as u64) as usize];
 
     let badge = h_flex()
         .size(size)
@@ -2043,19 +2043,25 @@ pub fn project_icon(
         .justify_center()
         .rounded(size * 0.28)
         .bg(linear_gradient(
-            45.,
-            linear_color_stop(rgb(bottom_left), 0.),
-            linear_color_stop(rgb(top_right), 1.),
-        ))
-        .text_size(size * 0.51)
-        .line_height(size)
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(white());
+            135.,
+            linear_color_stop(rgb(top_left), 0.),
+            linear_color_stop(rgb(bottom_right), 1.),
+        ));
 
     if remote.is_none()
         && let Some(initials) = project_initials(paths)
     {
-        return badge.child(initials);
+        let text_scale = if initials.chars().count() == 1 {
+            0.56
+        } else {
+            0.46
+        };
+        return badge
+            .text_size(size * text_scale)
+            .line_height(relative(1.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(white())
+            .child(initials);
     }
     let icon = remote.map_or(IconName::Folder, |remote| {
         icon_for_remote_connection(Some(remote))
@@ -2065,6 +2071,31 @@ pub fn project_icon(
             .size(IconSize::XSmall)
             .color(Color::Custom(white())),
     )
+}
+
+fn project_icon_hash(paths: &PathList, remote: Option<&RemoteConnectionOptions>) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    let mut write = |bytes: &[u8]| {
+        for &byte in bytes {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+        }
+    };
+    // Explicit separators keep the FNV-1a input independent of the standard library's Hash impls.
+    for path in paths.paths() {
+        for component in path.components() {
+            write(component.as_os_str().to_string_lossy().as_bytes());
+            write(&[0]);
+        }
+        write(&[0xff]);
+    }
+    if let Some(remote) = remote {
+        write(
+            remote_connection_identity(remote)
+                .persistence_key()
+                .as_bytes(),
+        );
+    }
+    hash
 }
 
 fn project_initials(paths: &PathList) -> Option<String> {
@@ -2648,6 +2679,58 @@ mod tests {
     use workspace::{AppState, PathList, open_paths};
 
     use super::*;
+
+    #[test]
+    fn project_icon_hash_is_stable_for_paths_and_remote_identity() {
+        let paths = PathList::new(&["projects/wu-plus", "projects/工具"]);
+        let reordered = PathList::new(&["projects/工具", "projects/./wu-plus"]);
+        assert_eq!(project_icon_hash(&paths, None), 0xe413754cd700e7be);
+        assert_eq!(project_icon_hash(&reordered, None), 0xe413754cd700e7be);
+
+        let ssh = remote::SshConnectionOptions {
+            host: "example.org".into(),
+            username: Some("dev".into()),
+            port: Some(2222),
+            ..Default::default()
+        };
+        let renamed = RemoteConnectionOptions::Ssh(remote::SshConnectionOptions {
+            nickname: Some("Development".into()),
+            ..ssh.clone()
+        });
+        let ssh = RemoteConnectionOptions::Ssh(ssh);
+        assert_eq!(project_icon_hash(&paths, Some(&ssh)), 0xe3736faf0b38aafb);
+        assert_eq!(
+            project_icon_hash(&reordered, Some(&renamed)),
+            0xe3736faf0b38aafb
+        );
+    }
+
+    #[test]
+    fn project_icon_gradients_keep_small_white_initials_readable() {
+        let white = gpui::Rgba::from(white());
+        for (gradients, backdrop) in [
+            (LIGHT_PROJECT_ICON_GRADIENTS, white),
+            (DARK_PROJECT_ICON_GRADIENTS, gpui::Rgba::from(gpui::black())),
+        ] {
+            for [top_left, bottom_right] in gradients {
+                for opacity in [1., INACTIVE_PROJECT_ICON_OPACITY] {
+                    let contrast = |stop| {
+                        let background = backdrop.blend(rgb(stop).opacity(opacity));
+                        let text = background.blend(white.opacity(opacity));
+                        ui::utils::calculate_contrast_ratio(text.into(), background.into())
+                    };
+                    assert!(
+                        contrast(top_left) >= 3.0,
+                        "{top_left:#08x} at opacity {opacity}"
+                    );
+                    assert!(
+                        contrast(bottom_right) > contrast(top_left),
+                        "{bottom_right:#08x} should be darker than {top_left:#08x}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn project_initials_support_compound_and_non_latin_names() {
