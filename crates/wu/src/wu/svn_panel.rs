@@ -396,6 +396,7 @@ pub(super) struct SvnPanel {
     changed_files_search: Entity<ChangedFilesSearch>,
     repositories_scroll: ScrollHandle,
     history: history::PanelHistory,
+    history_search: Entity<ChangedFilesSearch>,
     history_requests: history::Requests,
     commit_editor: Entity<Editor>,
     commit_has_text: bool,
@@ -592,6 +593,12 @@ impl SvnPanel {
             }),
             repositories_scroll: ScrollHandle::new(),
             history: history::PanelHistory::default(),
+            history_search: ChangedFilesSearch::new_with_placeholder(
+                window,
+                cx,
+                t!("Search SVN revisions…"),
+                Self::update_panel_history_search,
+            ),
             history_requests: history::Requests::default(),
             commit_editor,
             commit_has_text: false,
@@ -1039,6 +1046,7 @@ impl SvnPanel {
             self.repository_selections
                 .insert(previous.clone(), std::mem::take(&mut self.selected_paths));
         }
+        self.dismiss_panel_history_search(window, cx);
         self.history.reset_view(self.selected_root.as_deref());
         self.selected_root = root;
         self.reveal_selected_repository();

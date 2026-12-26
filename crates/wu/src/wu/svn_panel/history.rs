@@ -24,16 +24,19 @@ pub(super) struct PanelHistory {
     pub visible: bool,
     repositories: BTreeMap<PathBuf, History>,
     filtered: Option<(String, History)>,
+    search: Option<(ChangedFilesQuery, History)>,
 }
 
 impl PanelHistory {
     pub(super) fn clear(&mut self) {
         self.repositories.clear();
         self.filtered = None;
+        self.search = None;
     }
 
     pub(super) fn reset_view(&mut self, root: Option<&Path>) {
         self.filtered = None;
+        self.search = None;
         if let Some(history) = root.and_then(|root| self.repositories.get_mut(root)) {
             history.interactive = false;
             history.trim_cached_pages();
@@ -45,16 +48,32 @@ impl PanelHistory {
             .repositories
             .values()
             .chain(self.filtered.iter().map(|(_, history)| history))
+            .chain(self.search.iter().map(|(_, history)| history))
         {
             history.panel.list.remeasure();
         }
     }
 
     fn active(&self, root: &Path) -> Option<&History> {
+        self.search
+            .as_ref()
+            .map(|(_, history)| history)
+            .or_else(|| self.unsearched(root))
+    }
+
+    fn unsearched(&self, root: &Path) -> Option<&History> {
         self.filtered
             .as_ref()
             .map(|(_, history)| history)
             .or_else(|| self.repositories.get(root))
+    }
+
+    fn active_mut(&mut self, root: &Path) -> Option<&mut History> {
+        if self.search.is_some() {
+            self.search.as_mut().map(|(_, history)| history)
+        } else {
+            self.state_mut(root, self.filtered.is_some())
+        }
     }
 
     fn state_mut(&mut self, root: &Path, filtered: bool) -> Option<&mut History> {
@@ -433,6 +452,58 @@ mod tests {
         }
     }
 
+    #[gpui::test]
+    async fn sidebar_search_filters_cached_revisions_without_changing_normal_history(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let app_state = cx.update(workspace::AppState::test);
+        let project = project::Project::test(app_state.fs.clone(), [], cx).await;
+        let window = cx.add_window(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        window
+            .update(cx, |_, window, cx| {
+                let workspace = cx.weak_entity();
+                let panel = cx.new(|cx| SvnPanel::new(workspace, project, None, window, cx));
+                panel.update(cx, |panel, cx| {
+                    let root = PathBuf::from("checkout");
+                    panel.selected_root = Some(root.clone());
+                    panel.history.visible = true;
+                    let history = panel.history.repositories.entry(root.clone()).or_default();
+                    history.receive_in_panel(
+                        Page {
+                            revisions: [(87, "Update README"), (61, "修复用户列表")]
+                                .into_iter()
+                                .map(|(revision, message)| Revision {
+                                    revision,
+                                    message: message.to_owned(),
+                                    author: String::new(),
+                                    date: String::new(),
+                                    paths: Vec::new(),
+                                })
+                                .collect(),
+                            next_before: None,
+                        },
+                        false,
+                    );
+                    for (query, revision) in [("readme", 87), ("R61", 61), ("用户", 61)] {
+                        panel.search_panel_history(ChangedFilesQuery::from_text(query), window, cx);
+                        assert!(
+                            panel
+                                .history
+                                .active(&root)
+                                .unwrap()
+                                .entries
+                                .iter()
+                                .map(|entry| entry.revision)
+                                .eq([revision])
+                        );
+                    }
+                    panel.dismiss_panel_history_search(window, cx);
+                    assert_eq!(panel.history.active(&root).unwrap().entries.len(), 2);
+                });
+            })
+            .unwrap();
+    }
+
     #[test]
     fn shares_matching_in_flight_history_until_invalidated() {
         let mut requests = Requests::default();
@@ -679,6 +750,148 @@ impl History {
 }
 
 impl SvnPanel {
+    pub(super) fn dismiss_panel_history_search(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.history.search = None;
+        self.history_search
+            .update(cx, |search, cx| search.dismiss(window, cx));
+    }
+
+    pub(super) fn update_panel_history_search(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let query = self.history_search.read(cx).query(cx);
+        if query.is_empty() || !self.history.visible {
+            self.history.search = None;
+        } else if self
+            .history
+            .search
+            .as_ref()
+            .is_none_or(|(current, _)| *current != query)
+        {
+            self.search_panel_history(query, window, cx);
+        }
+    }
+
+    fn search_panel_history(
+        &mut self,
+        query: ChangedFilesQuery,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self.selected_root.clone() else {
+            return;
+        };
+        let path = self
+            .history
+            .filtered
+            .as_ref()
+            .map_or_else(|| ".".to_owned(), |(path, _)| path.clone());
+        let matches = |entry: &Revision, query: &ChangedFilesQuery| {
+            query.matches(&entry.message) || query.matches(&format!("r{}", entry.revision))
+        };
+        let mut result = History::default();
+        let mut before = None;
+        if let Some(history) = self
+            .history
+            .unsearched(&root)
+            .filter(|history| history.loaded)
+        {
+            let revisions = history
+                .entries
+                .iter()
+                .filter(|entry| matches(entry, &query))
+                .cloned()
+                .collect();
+            result.receive_in_panel(
+                Page {
+                    revisions,
+                    next_before: None,
+                },
+                false,
+            );
+            before = history.next_before;
+        }
+        if before.is_some() || !result.loaded {
+            let query = query.clone();
+            result.loading = Some(cx.spawn_in(window, async move |panel, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(150))
+                    .await;
+                loop {
+                    let revision = before.map(|revision| revision.to_string());
+                    let fetch = panel.update(cx, |panel, cx| {
+                        panel.request_history(&root, &path, revision.as_deref(), cx)
+                    });
+                    let page = match fetch {
+                        Ok(Some(fetch)) => {
+                            fetch
+                                .load(
+                                    &panel,
+                                    |panel| {
+                                        panel.history.visible
+                                            && panel.selected_root.as_ref() == Some(&root)
+                                            && panel
+                                                .history
+                                                .search
+                                                .as_ref()
+                                                .is_some_and(|(current, _)| *current == query)
+                                    },
+                                    cx,
+                                )
+                                .await
+                        }
+                        Ok(None) => Err(rpc::Error {
+                            kind: "unavailable".into(),
+                            message: t!("Failed to load commit history").to_string(),
+                        }),
+                        Err(_) => return,
+                    };
+                    let applied = panel.update(cx, |panel, cx| {
+                        let Some((_, history)) = panel
+                            .history
+                            .search
+                            .as_mut()
+                            .filter(|(current, _)| *current == query)
+                        else {
+                            return false;
+                        };
+                        match page {
+                            Ok(mut page) => {
+                                before = page.next_before.take();
+                                page.revisions.retain(|entry| matches(entry, &query));
+                                history.receive_in_panel(page, true);
+                                if before.is_none() {
+                                    history.loading = None;
+                                }
+                            }
+                            Err(error) => {
+                                before = None;
+                                history.loading = None;
+                                history.failed = error.kind != "cancelled";
+                                if history.failed {
+                                    let url = panel.repo().map(|repo| repo.copy.url.clone());
+                                    panel.record_error(&error, url);
+                                }
+                            }
+                        }
+                        cx.notify();
+                        true
+                    });
+                    if !applied.unwrap_or(false) || before.is_none() {
+                        break;
+                    }
+                }
+            }));
+        }
+        self.history.search = Some((query, result));
+    }
+
     pub(super) fn preload_history(
         &mut self,
         retry_failed: bool,
@@ -714,6 +927,13 @@ impl SvnPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some((query, _)) = &self.history.search {
+            if !append {
+                self.search_panel_history(query.clone(), window, cx);
+                cx.notify();
+            }
+            return;
+        }
         let before = if append {
             let Some(history) = self
                 .selected_root
@@ -740,6 +960,7 @@ impl SvnPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.dismiss_panel_history_search(window, cx);
         self.history.filtered = Some((path.clone(), History::default()));
         self.history.visible = true;
         self.load_panel_history(Some(path), before, false, true, window, cx);
@@ -786,7 +1007,7 @@ impl SvnPanel {
                             && filtered == panel.history.filtered.is_some()
                             && panel
                                 .history
-                                .active(&root)
+                                .unsearched(&root)
                                 .is_some_and(|history| history.interactive)
                     },
                     cx,
@@ -911,6 +1132,9 @@ impl SvnPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.selected_root.as_deref() == Some(root) {
+            self.dismiss_panel_history_search(window, cx);
+        }
         // The following status scan preloads the repository history using the updated working copy.
         if switched {
             self.discard_history_for(root);
@@ -1147,11 +1371,18 @@ impl SvnPanel {
                         return;
                     }
                     this.change_list.scroll_to_top();
+                    this.dismiss_panel_history_search(window, cx);
                     this.history.reset_view(this.selected_root.as_deref());
                     this.history.visible = history;
-                    this.focus.focus(window, cx);
                     if history {
+                        this.history_search
+                            .read(cx)
+                            .focus_handle()
+                            .clone()
+                            .focus(window, cx);
                         this.preload_history(true, window, cx);
+                    } else {
+                        this.focus.focus(window, cx);
                     }
                     cx.notify();
                 }))
@@ -1177,7 +1408,12 @@ impl SvnPanel {
     ) {
         if self.busy
             || !self.history.visible
-            || !self.focus.is_focused(window)
+            || !(self.focus.is_focused(window)
+                || self
+                    .history_search
+                    .read(cx)
+                    .focus_handle()
+                    .is_focused(window))
             || event.keystroke.modifiers != gpui::Modifiers::default()
         {
             return;
@@ -1185,8 +1421,7 @@ impl SvnPanel {
         let Some(root) = self.selected_root.clone() else {
             return;
         };
-        let filtered = self.history.filtered.is_some();
-        let Some(history) = self.history.state_mut(&root, filtered) else {
+        let Some(history) = self.history.active_mut(&root) else {
             return;
         };
         let key = event.keystroke.key.as_ref();
@@ -1256,8 +1491,7 @@ impl SvnPanel {
         let Some(root) = self.selected_root.clone() else {
             return;
         };
-        let filtered = self.history.filtered.is_some();
-        let Some(history) = self.history.state_mut(&root, filtered) else {
+        let Some(history) = self.history.active_mut(&root) else {
             return;
         };
         history.panel.focused = Some(row);
@@ -1288,14 +1522,19 @@ impl SvnPanel {
             return gpui::Empty.into_any_element();
         };
         let history = self.history.active(root);
+        let searching = self.history.search.is_some();
         let Some(history) = history.filter(|history| !history.entries.is_empty()) else {
             let failed = history.is_some_and(|history| history.failed);
             let loading = history.is_some_and(|history| history.loading.is_some())
                 || (self.scanning && history.is_none_or(|history| history.needs_load(false)));
-            let message = if loading {
+            let message = if loading && searching {
+                t!("Searching…")
+            } else if loading {
                 t!("Loading Commit History…")
             } else if failed {
                 t!("Failed to load commit history")
+            } else if searching {
+                t!("No matching revisions")
             } else {
                 t!("No commits yet")
             };
@@ -1342,7 +1581,10 @@ impl SvnPanel {
                             .size_full(),
                     )
                     .when(
-                        !self.busy && !history.failed && history.next_page().is_some(),
+                        !searching
+                            && !self.busy
+                            && !history.failed
+                            && history.next_page().is_some(),
                         {
                             let list_state = list_state.clone();
                             move |element| {
@@ -1360,6 +1602,7 @@ impl SvnPanel {
                                         panel
                                             .update(cx, |panel, cx| {
                                                 if !panel.busy
+                                                    && panel.history.search.is_none()
                                                     && panel.history.visible
                                                     && panel.selected_root.as_ref() == Some(&root)
                                                     && panel
@@ -1387,7 +1630,8 @@ impl SvnPanel {
                     .vertical_scrollbar_for(&list_state, window, cx),
             )
             .when(
-                history.next_before.is_some() && (history.loading.is_some() || history.failed),
+                (searching || history.next_before.is_some())
+                    && (history.loading.is_some() || history.failed),
                 |panel| {
                     let loading = history.loading.is_some();
                     panel.child(
@@ -1396,7 +1640,9 @@ impl SvnPanel {
                             .px_2()
                             .py_1()
                             .child(
-                                Label::new(if loading {
+                                Label::new(if searching && loading {
+                                    t!("Searching…")
+                                } else if loading {
                                     t!("Loading Commit History…")
                                 } else {
                                     t!("Failed to load commit history")
@@ -1407,9 +1653,12 @@ impl SvnPanel {
                             .when(!loading, |row| {
                                 row.child(
                                     Button::new("svn-retry-history", t!("Retry"))
-                                        .disabled(self.busy || history.next_page().is_none())
-                                        .on_click(cx.listener(|panel, _, window, cx| {
-                                            panel.load_history(true, window, cx)
+                                        .disabled(
+                                            self.busy
+                                                || !searching && history.next_page().is_none(),
+                                        )
+                                        .on_click(cx.listener(move |panel, _, window, cx| {
+                                            panel.load_history(!searching, window, cx)
                                         })),
                                 )
                             }),
@@ -1447,7 +1696,13 @@ impl SvnPanel {
         let hover = colors.element_hover;
         let selected = colors.element_selected;
         let focus = colors.panel_focused_border;
-        let focused = history.panel.focused == Some(row) && self.focus.is_focused(window);
+        let focused = history.panel.focused == Some(row)
+            && (self.focus.is_focused(window)
+                || self
+                    .history_search
+                    .read(cx)
+                    .focus_handle()
+                    .is_focused(window));
         if let Some(path_index) = row.path {
             let Some(changed) = entry.paths.get(path_index) else {
                 return gpui::Empty.into_any_element();
@@ -1476,7 +1731,12 @@ impl SvnPanel {
                         .hover(move |row| row.bg(hover))
                         .tooltip(Tooltip::text(changed.path.clone()))
                         .on_click(cx.listener(move |panel, _, window, cx| {
-                            panel.focus.focus(window, cx);
+                            panel
+                                .history_search
+                                .read(cx)
+                                .focus_handle()
+                                .clone()
+                                .focus(window, cx);
                             panel.activate_history_row(row, window, cx);
                         }))
                 })
@@ -1494,6 +1754,13 @@ impl SvnPanel {
         let last = entry_index + 1 == history.entries.len();
         let expanded = history.panel.expanded.contains(&revision);
         let graph = self.view_options.history_graph;
+        let query = self
+            .history
+            .search
+            .as_ref()
+            .map(|(query, _)| query)
+            .cloned()
+            .unwrap_or_default();
         let accent = colors.text_accent;
         let background = colors.panel_background;
         let now = time::OffsetDateTime::now_utc();
@@ -1504,7 +1771,13 @@ impl SvnPanel {
                 .alpha(0.5)
                 .flex_none()
         };
-        let subject = entry.message.lines().next().unwrap_or_default().to_owned();
+        let subject: SharedString = entry
+            .message
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_owned()
+            .into();
         let age = time::OffsetDateTime::parse(
             &entry.date,
             &time::format_description::well_known::Rfc3339,
@@ -1576,22 +1849,27 @@ impl SvnPanel {
                                     ),
                             )
                             .child(
-                                div().flex_1().min_w_0().child(
-                                    Label::new(subject.clone())
-                                        .size(LabelSize::Small)
-                                        .truncate(),
-                                ),
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(query.label(subject.clone(), &subject, 0).truncate()),
                             )
                             .child(
-                                Label::new(id.clone())
-                                    .size(LabelSize::Small)
+                                query
+                                    .label(id.clone().into(), &id, 0)
                                     .color(Color::Muted)
                                     .flex_none(),
                             ),
                     )
                 },
                 |row| {
-                    row.child(Label::new(subject.clone()).truncate()).child(
+                    row.child(
+                        query
+                            .label(subject.clone(), &subject, 0)
+                            .size(LabelSize::Default)
+                            .truncate(),
+                    )
+                    .child(
                         h_flex()
                             .w_full()
                             .min_w_0()
@@ -1620,8 +1898,8 @@ impl SvnPanel {
                                 .child(dot())
                             })
                             .child(
-                                Label::new(id.clone())
-                                    .size(LabelSize::Small)
+                                query
+                                    .label(id.clone().into(), &id, 0)
                                     .color(Color::Muted)
                                     .flex_none(),
                             ),
@@ -1630,7 +1908,12 @@ impl SvnPanel {
             )
             .tooltip(Tooltip::text(tooltip))
             .on_click(cx.listener(move |panel, _, window, cx| {
-                panel.focus.focus(window, cx);
+                panel
+                    .history_search
+                    .read(cx)
+                    .focus_handle()
+                    .clone()
+                    .focus(window, cx);
                 panel.activate_history_row(row, window, cx);
             }))
             .into_any_element()

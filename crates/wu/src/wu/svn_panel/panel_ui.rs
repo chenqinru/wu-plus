@@ -796,6 +796,11 @@ impl SvnPanel {
                     })
                     .when(self.history.visible, |tools| {
                         tools
+                            .child(ChangedFilesSearch::search_button(
+                                &self.history_search,
+                                "svn-history-search",
+                                t!("Search SVN revisions…"),
+                            ))
                             .child(
                                 IconButton::new("svn-open-log", IconName::GitGraph)
                                     .icon_size(IconSize::Small)
@@ -2093,12 +2098,22 @@ impl Render for SvnPanel {
                     .children(self.repository_section(window, cx))
                     .map(|panel| {
                         if self.history.visible {
-                            let panel = panel
-                                .when(self.repo().is_some(), |panel| panel.child(self.toolbar(cx)));
-                            if let Some(placeholder) = self.workspace_placeholder(cx) {
-                                return panel.child(placeholder);
-                            }
-                            return panel.child(self.render_history(window, cx));
+                            return panel.child(
+                                ChangedFilesSearch::scope(v_flex(), &self.history_search, cx)
+                                    .flex_1()
+                                    .min_h_0()
+                                    .when(self.repo().is_some(), |panel| {
+                                        panel.child(self.toolbar(cx))
+                                    })
+                                    .children(ChangedFilesSearch::popup(&self.history_search, cx))
+                                    .map(|panel| {
+                                        if let Some(placeholder) = self.workspace_placeholder(cx) {
+                                            panel.child(placeholder)
+                                        } else {
+                                            panel.child(self.render_history(window, cx))
+                                        }
+                                    }),
+                            );
                         }
                         if self.commit_editor_expanded {
                             return panel.when(self.repo().is_some(), |panel| {

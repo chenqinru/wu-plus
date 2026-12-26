@@ -227,16 +227,19 @@ impl ChangedFilesSearch {
         cx: &mut Context<T>,
         reset_scroll: impl Fn(&mut T) + 'static,
     ) -> Entity<Self> {
-        Self::new_with_placeholder(window, cx, t!("Search changed files…"), move |this, _| {
-            reset_scroll(this)
-        })
+        Self::new_with_placeholder(
+            window,
+            cx,
+            t!("Search changed files…"),
+            move |this, _, _| reset_scroll(this),
+        )
     }
 
-    pub(crate) fn new_with_placeholder<T: 'static>(
+    pub fn new_with_placeholder<T: 'static>(
         window: &mut Window,
         cx: &mut Context<T>,
         placeholder: SharedString,
-        on_edit: impl Fn(&mut T, &mut Context<T>) + 'static,
+        on_edit: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
     ) -> Entity<Self> {
         let search = cx.new(|cx| {
             let editor = cx.new(|cx| {
@@ -256,9 +259,9 @@ impl ChangedFilesSearch {
             }
         });
         let editor = search.read(cx).editor.clone();
-        cx.subscribe(&editor, move |this, _, event, cx| {
+        cx.subscribe_in(&editor, window, move |this, _, event, window, cx| {
             if matches!(event, EditorEvent::BufferEdited) {
-                on_edit(this, cx);
+                on_edit(this, window, cx);
                 cx.notify();
             }
         })
@@ -301,7 +304,7 @@ impl ChangedFilesSearch {
         cx.notify();
     }
 
-    pub(crate) fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.active {
             self.active = false;
             self.editor
@@ -352,7 +355,7 @@ impl ChangedFilesSearch {
         Self::search_button(search, "search-changed-files", t!("Search changed files…"))
     }
 
-    pub(crate) fn search_button(
+    pub fn search_button(
         search: &Entity<Self>,
         id: &'static str,
         label: SharedString,

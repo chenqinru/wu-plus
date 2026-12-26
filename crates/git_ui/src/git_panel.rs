@@ -1858,7 +1858,7 @@ impl GitPanel {
                     window,
                     cx,
                     t!("Search commits…"),
-                    Self::update_history_search,
+                    |panel, _, cx| panel.update_history_search(cx),
                 ),
                 history_query: ChangedFilesQuery::default(),
                 history_search_matches: HashSet::default(),
