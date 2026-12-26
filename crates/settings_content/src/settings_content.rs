@@ -1528,6 +1528,7 @@ pub struct DevContainerConnection {
     pub use_podman: bool,
     pub extension_ids: Vec<String>,
     pub remote_env: BTreeMap<String, String>,
+    pub wsl_distro: Option<String>,
 }
 
 #[with_fallible_options]

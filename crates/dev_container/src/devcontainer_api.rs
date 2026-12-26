@@ -307,6 +307,7 @@ pub async fn start_dev_container_with_config(
                 remote_user,
                 extension_ids,
                 remote_env: remote_env.into_iter().collect(),
+                wsl_distro: None,
             };
 
             Ok((connection, remote_workspace_folder))
@@ -342,13 +343,24 @@ pub struct RunningContainer {
     pub name: String,
     pub image: String,
     pub status: String,
+    pub wsl_distro: Option<String>,
 }
 
 pub async fn list_running_containers(
     use_podman: bool,
+    wsl_distro: Option<&str>,
 ) -> Result<Vec<RunningContainer>, DevContainerError> {
+    // Docker Desktop leaves distros without WSL integration with no working CLI.
+    let wsl_distro = match wsl_distro {
+        Some(distro) => container_cli_output(use_podman, Some(distro), &["--version"])
+            .await
+            .is_ok()
+            .then_some(distro),
+        None => None,
+    };
     let output = container_cli_output(
         use_podman,
+        wsl_distro,
         &[
             "ps",
             "--no-trunc",
@@ -357,15 +369,17 @@ pub async fn list_running_containers(
         ],
     )
     .await?;
-    Ok(parse_running_containers(&output))
+    Ok(parse_running_containers(&output, wsl_distro))
 }
 
 pub async fn attach_to_running_container(
     container: &RunningContainer,
     use_podman: bool,
 ) -> Result<(DevContainerConnection, String), DevContainerError> {
+    let wsl_distro = container.wsl_distro.as_deref();
     let inspect = container_cli_output(
         use_podman,
+        wsl_distro,
         &[
             "inspect",
             "--format",
@@ -376,9 +390,13 @@ pub async fn attach_to_running_container(
     .await?;
     let (configured_user, working_directory) = parse_user_and_working_directory(&inspect);
 
-    let remote_user = match container_cli_output(use_podman, &["exec", &container.id, "id", "-un"])
-        .await
-        .map(|user| user.trim().to_string())
+    let remote_user = match container_cli_output(
+        use_podman,
+        wsl_distro,
+        &["exec", &container.id, "id", "-un"],
+    )
+    .await
+    .map(|user| user.trim().to_string())
     {
         Ok(user) if !user.is_empty() => user,
         _ => fallback_container_user(configured_user),
@@ -387,6 +405,7 @@ pub async fn attach_to_running_container(
     let starting_directory = match working_directory {
         "" | "/" => container_cli_output(
             use_podman,
+            wsl_distro,
             &[
                 "exec",
                 "-u",
@@ -411,16 +430,35 @@ pub async fn attach_to_running_container(
         remote_user,
         extension_ids: Vec::new(),
         remote_env: Default::default(),
+        wsl_distro: container.wsl_distro.clone(),
     };
     Ok((connection, starting_directory))
 }
 
+fn container_cli_command(
+    use_podman: bool,
+    wsl_distro: Option<&str>,
+    arguments: &[&str],
+) -> util::command::Command {
+    let cli = if use_podman { "podman" } else { "docker" };
+    let mut command = match wsl_distro {
+        Some(distro) => {
+            let mut command = util::command::new_command("wsl.exe");
+            command.args(["--distribution", distro, "--exec", cli]);
+            command
+        }
+        None => util::command::new_command(cli),
+    };
+    command.args(arguments);
+    command
+}
+
 async fn container_cli_output(
     use_podman: bool,
+    wsl_distro: Option<&str>,
     arguments: &[&str],
 ) -> Result<String, DevContainerError> {
-    let mut command = util::command::new_command(if use_podman { "podman" } else { "docker" });
-    command.args(arguments);
+    let mut command = container_cli_command(use_podman, wsl_distro, arguments);
     let output = command.output().await.map_err(|error| {
         log::error!("Unable to run the container CLI: {error:?}");
         DevContainerError::DockerNotAvailable
@@ -436,7 +474,7 @@ async fn container_cli_output(
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-fn parse_running_containers(output: &str) -> Vec<RunningContainer> {
+fn parse_running_containers(output: &str, wsl_distro: Option<&str>) -> Vec<RunningContainer> {
     output
         .lines()
         .filter_map(|line| {
@@ -452,6 +490,7 @@ fn parse_running_containers(output: &str) -> Vec<RunningContainer> {
                 name: name.to_string(),
                 image: fields.next().unwrap_or_default().to_string(),
                 status: fields.next().unwrap_or_default().to_string(),
+                wsl_distro: wsl_distro.map(str::to_string),
             })
         })
         .collect()
@@ -636,8 +675,8 @@ mod tests {
     use std::path::PathBuf;
 
     use crate::devcontainer_api::{
-        DevContainerConfig, RunningContainer, fallback_container_user, find_configs_in_snapshot,
-        parse_running_containers, parse_user_and_working_directory,
+        DevContainerConfig, RunningContainer, container_cli_command, fallback_container_user,
+        find_configs_in_snapshot, parse_running_containers, parse_user_and_working_directory,
     };
     use fs::FakeFs;
     use gpui::TestAppContext;
@@ -650,20 +689,47 @@ mod tests {
     fn running_containers_are_read_from_ps_output() {
         let output = "abc123\tweb,web-alias\tnginx:latest\tUp 2 hours\n\n\tignored\ndef456\t\t\t\n";
         assert_eq!(
-            parse_running_containers(output),
+            parse_running_containers(output, Some("archlinux")),
             vec![
                 RunningContainer {
                     id: "abc123".to_string(),
                     name: "web".to_string(),
                     image: "nginx:latest".to_string(),
                     status: "Up 2 hours".to_string(),
+                    wsl_distro: Some("archlinux".to_string()),
                 },
                 RunningContainer {
                     id: "def456".to_string(),
                     name: "def456".to_string(),
                     image: String::new(),
                     status: String::new(),
+                    wsl_distro: Some("archlinux".to_string()),
                 },
+            ]
+        );
+    }
+
+    #[test]
+    fn container_cli_runs_inside_the_wsl_distro_when_given() {
+        let command_line = |use_podman, wsl_distro| {
+            let command = container_cli_command(use_podman, wsl_distro, &["ps", "--no-trunc"]);
+            std::iter::once(command.get_program())
+                .chain(command.get_args())
+                .map(|part| part.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(command_line(false, None), ["docker", "ps", "--no-trunc"]);
+        assert_eq!(
+            command_line(true, Some("archlinux")),
+            [
+                "wsl.exe",
+                "--distribution",
+                "archlinux",
+                "--exec",
+                "podman",
+                "ps",
+                "--no-trunc"
             ]
         );
     }

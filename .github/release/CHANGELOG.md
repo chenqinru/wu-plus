@@ -4,6 +4,18 @@ All notable user-facing changes to Wu are listed here, newest first.
 
 ## Unreleased
 
+## 1.8.1.1 - 2026-12-26
+
+- 同步 Wu v1.8.1。文件差异视图只显示未暂存的改动，修复受信任工作区中 git-crypt 文件的编辑器行号栏差异标记。
+- 修复在 WSL 窗口连接由 Windows Docker 运行的容器，以及 Claude 模型选择器的默认模型名称显示。
+
+## 1.8.1 - 2026-12-22
+
+- Fix editor gutter diffs for git-crypt files in trusted worktrees.
+- Show only unstaged changes in the file diff.
+- Fix Attach to Running Container using the Windows Docker in a WSL window.
+- Fix a new default Claude model showing as "Default (recommended)" in the model picker.
+
 ## 1.8.0.1 - 2026-12-12
 
 - 同步 Wu v1.8.0。新增复制所选文本及其文件位置的命令，修复 Git 面板无法用快捷键丢弃文件改动的问题。
