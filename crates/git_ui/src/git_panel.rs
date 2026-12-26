@@ -5571,6 +5571,9 @@ impl GitPanel {
                 self.set_generate_commit_message_task(None, cx);
             }
             if self.active_tab == GitPanelTab::History {
+                self.history_selection = None;
+                self.history_context_menu_commit = None;
+                self.context_menu = None;
                 self.set_commit_history(CommitHistory::Loading, cx);
             }
         }
@@ -7681,6 +7684,7 @@ impl GitPanel {
             .flex_1()
             .size_full()
             .overflow_hidden()
+            .children(self.render_repositories_section(cx))
             .children(self.render_history_header(cx))
             .map(|this| {
                 let has_repo = self.active_repository.is_some();
@@ -14172,6 +14176,23 @@ mod tests {
             }),
         )
         .await;
+        let project_a_commit: Oid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".parse().unwrap();
+        let project_b_commit: Oid = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".parse().unwrap();
+        for (dot_git, sha) in [
+            (path!("/root/project-a/.git"), project_a_commit),
+            (path!("/root/project-b/.git"), project_b_commit),
+        ] {
+            fs.with_git_state(Path::new(dot_git), false, |state| {
+                state.current_branch_name = None;
+                state.refs.insert("HEAD".into(), sha.to_string());
+                state.graph_commits = vec![Arc::new(InitialGraphCommitData {
+                    sha,
+                    parents: SmallVec::new(),
+                    ref_names: Vec::new(),
+                })];
+            })
+            .unwrap();
+        }
         fs.set_status_for_repo(
             Path::new(path!("/root/project-b/.git")),
             &[("b.rs", StatusCode::Modified.worktree())],
@@ -14235,6 +14256,40 @@ mod tests {
             active_path.as_deref(),
             Some(Path::new(path!("/root/project-b")))
         );
+
+        panel.update_in(cx, |panel, window, cx| {
+            panel.activate_history_tab(&ActivateHistoryTab, window, cx);
+        });
+        cx.run_until_parked();
+        panel.read_with(cx, |panel, _| {
+            assert!(
+                panel
+                    .commit_history_entries()
+                    .iter()
+                    .map(|entry| entry.sha)
+                    .eq([project_b_commit])
+            );
+        });
+        let project_a_row = cx
+            .debug_bounds("repository-row-project-a")
+            .expect("project-a should be listed on the History tab");
+        cx.simulate_click(project_a_row.center(), Modifiers::none());
+        cx.run_until_parked();
+        panel.read_with(cx, |panel, cx| {
+            assert_eq!(panel.active_tab, GitPanelTab::History);
+            assert_eq!(panel.active_repository.as_ref(), Some(&repository_a));
+            assert_eq!(
+                panel.project.read(cx).active_repository(cx),
+                Some(repository_a.clone())
+            );
+            assert!(
+                panel
+                    .commit_history_entries()
+                    .iter()
+                    .map(|entry| entry.sha)
+                    .eq([project_a_commit])
+            );
+        });
 
         let header = cx
             .debug_bounds("repositories-header")
