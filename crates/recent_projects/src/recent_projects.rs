@@ -28,7 +28,8 @@ use disconnected_overlay::DisconnectedOverlay;
 use fuzzy_nucleo::{StringMatch, StringMatchCandidate, match_strings};
 use gpui::{
     Action, AnyElement, App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
-    FontWeight, Subscription, Task, TaskExt, WeakEntity, Window, actions, hsla, px,
+    FontWeight, Subscription, Task, TaskExt, WeakEntity, Window, actions, linear_color_stop,
+    linear_gradient, px, rgb, white,
 };
 use i18n::{n, t};
 
@@ -2003,29 +2004,53 @@ pub fn project_icon(
     size: Pixels,
     cx: &App,
 ) -> Div {
-    const HUES: [f32; 12] = [
-        206., 266., 157., 326., 35., 187., 226., 355., 116., 287., 54., 139.,
+    // Default light and dark pairs from JetBrains IntelliJ Community's ProjectIconPalette.
+    const LIGHT_GRADIENTS: [[u32; 2]; 9] = [
+        [0xDB3D3C, 0xFF8E42],
+        [0xF57236, 0xFCBA3F],
+        [0x2BC8BB, 0x36EBAE],
+        [0x359AF2, 0x57DBFF],
+        [0x8379FB, 0x85A8FF],
+        [0x7E54B5, 0x9486FF],
+        [0xD63CC8, 0xF582B9],
+        [0x954294, 0xC87DFF],
+        [0xE75371, 0xFF78B5],
+    ];
+    const DARK_GRADIENTS: [[u32; 2]; 9] = [
+        [0xCE443C, 0xE77E41],
+        [0xE27237, 0xE8A83E],
+        [0x2DBCAD, 0x35D6A4],
+        [0x3895E1, 0x51C5EA],
+        [0x7B75E8, 0x7D99EB],
+        [0x7854AD, 0x897AE6],
+        [0x8F4593, 0xB572E3],
+        [0xC840B9, 0xE074AE],
+        [0xD75370, 0xE96FA3],
     ];
     let mut hasher = DefaultHasher::new();
     paths.hash(&mut hasher);
     remote.map(remote_connection_identity).hash(&mut hasher);
-    let hue = HUES[(hasher.finish() % HUES.len() as u64) as usize] / 360.;
-    let (background, foreground) = if cx.theme().appearance().is_light() {
-        (hsla(hue, 0.30, 0.87, 1.), hsla(hue, 0.36, 0.29, 1.))
+    let gradients = if cx.theme().appearance().is_light() {
+        &LIGHT_GRADIENTS
     } else {
-        (hsla(hue, 0.28, 0.27, 1.), hsla(hue, 0.36, 0.85, 1.))
+        &DARK_GRADIENTS
     };
+    let [top_right, bottom_left] = gradients[(hasher.finish() % gradients.len() as u64) as usize];
 
     let badge = h_flex()
         .size(size)
         .flex_none()
         .justify_center()
         .rounded(size * 0.28)
-        .bg(background)
+        .bg(linear_gradient(
+            45.,
+            linear_color_stop(rgb(bottom_left), 0.),
+            linear_color_stop(rgb(top_right), 1.),
+        ))
         .text_size(size * 0.51)
         .line_height(size)
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(foreground);
+        .text_color(white());
 
     if remote.is_none()
         && let Some(initials) = project_initials(paths)
@@ -2038,7 +2063,7 @@ pub fn project_icon(
     badge.child(
         Icon::new(icon)
             .size(IconSize::XSmall)
-            .color(Color::Custom(foreground)),
+            .color(Color::Custom(white())),
     )
 }
 
