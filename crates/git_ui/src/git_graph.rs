@@ -5,7 +5,7 @@ use crate::{
     commit_view::CommitView,
     git_status_icon,
 };
-use collections::{BTreeMap, HashMap, IndexSet};
+use collections::{BTreeMap, BTreeSet, HashMap, IndexSet};
 use editor::Editor;
 use file_icons::FileIcons;
 use git::{
@@ -17,8 +17,8 @@ use git::{
 use gpui::{
     Action, Anchor, AnyElement, App, Bounds, ClickEvent, ClipboardItem, DefiniteLength,
     DismissEvent, DragMoveEvent, ElementId, Empty, Entity, EventEmitter, FocusHandle, Focusable,
-    Hsla, MouseButton, MouseDownEvent, PathBuilder, Pixels, Point, ScrollHandle, ScrollStrategy,
-    ScrollWheelEvent, SharedString, Subscription, Task, TextStyleRefinement,
+    Hsla, Modifiers, MouseButton, MouseDownEvent, PathBuilder, Pixels, Point, ScrollHandle,
+    ScrollStrategy, ScrollWheelEvent, SharedString, Subscription, Task, TextStyleRefinement,
     UniformListScrollHandle, WeakEntity, Window, actions, anchored, deferred, point, prelude::*,
     px, uniform_list,
 };
@@ -39,7 +39,7 @@ use settings::{GitGraphDateFormat, Settings as _};
 use smallvec::{SmallVec, smallvec};
 use std::{
     cell::Cell,
-    ops::{Range, RangeInclusive},
+    ops::Range,
     rc::Rc,
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
@@ -1523,6 +1523,148 @@ enum CommitRangeRow {
     Status(SharedString, Option<SharedString>),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CommitLogSelectionMode {
+    Single,
+    Range,
+    Toggle,
+}
+
+impl CommitLogSelectionMode {
+    pub fn from_modifiers(modifiers: Modifiers) -> Self {
+        if modifiers.shift {
+            Self::Range
+        } else if modifiers.secondary() {
+            Self::Toggle
+        } else {
+            Self::Single
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+pub struct CommitLogSelection<T> {
+    anchor: Option<T>,
+    toggled: BTreeSet<T>,
+}
+
+impl<T> Default for CommitLogSelection<T> {
+    fn default() -> Self {
+        Self {
+            anchor: None,
+            toggled: BTreeSet::new(),
+        }
+    }
+}
+
+impl<T: Copy + Ord> CommitLogSelection<T> {
+    pub fn rows(
+        &self,
+        primary: Option<T>,
+        row_for_key: impl Fn(T) -> Option<usize>,
+    ) -> SelectedCommitRows {
+        if !self.toggled.is_empty() {
+            return SelectedCommitRows {
+                toggled: self
+                    .toggled
+                    .iter()
+                    .copied()
+                    .filter_map(row_for_key)
+                    .collect(),
+                ..Default::default()
+            };
+        }
+        let Some(end) = primary.and_then(&row_for_key) else {
+            return SelectedCommitRows::default();
+        };
+        let start = self.anchor.and_then(row_for_key).unwrap_or(end);
+        SelectedCommitRows {
+            range: start.min(end)..start.max(end) + 1,
+            ..Default::default()
+        }
+    }
+
+    pub fn select(
+        &self,
+        primary: Option<T>,
+        target: T,
+        mode: CommitLogSelectionMode,
+        row_for_key: impl Fn(T) -> Option<usize>,
+        key_for_row: impl Fn(usize) -> Option<T>,
+    ) -> (Self, Option<T>) {
+        let mut selection = Self::default();
+        let primary = match mode {
+            CommitLogSelectionMode::Single => Some(target),
+            CommitLogSelectionMode::Range => {
+                selection.anchor = self.anchor.or(primary);
+                Some(target)
+            }
+            CommitLogSelectionMode::Toggle => {
+                selection.toggled = if self.toggled.is_empty() {
+                    self.rows(primary, &row_for_key)
+                        .iter()
+                        .filter_map(key_for_row)
+                        .collect()
+                } else {
+                    self.toggled.clone()
+                };
+                let primary = if selection.toggled.remove(&target) {
+                    primary.filter(|&key| key != target).or_else(|| {
+                        selection
+                            .toggled
+                            .iter()
+                            .copied()
+                            .min_by_key(|&key| row_for_key(key))
+                    })
+                } else {
+                    selection.toggled.insert(target);
+                    Some(target)
+                };
+                if selection.toggled.len() <= 1 {
+                    selection.toggled.clear();
+                }
+                primary
+            }
+        };
+        (selection, primary)
+    }
+
+    pub fn retain(&mut self, primary: &mut Option<T>, is_present: impl Fn(T) -> bool) {
+        if !self.toggled.is_empty() {
+            self.toggled.retain(|&key| is_present(key));
+            *primary = primary
+                .filter(|key| self.toggled.contains(key))
+                .or_else(|| self.toggled.first().copied());
+            if self.toggled.len() <= 1 {
+                self.toggled.clear();
+            }
+        }
+        self.anchor = self
+            .anchor
+            .filter(|&key| primary.is_some() && is_present(key));
+    }
+}
+
+#[derive(Default)]
+pub struct SelectedCommitRows {
+    range: Range<usize>,
+    toggled: BTreeSet<usize>,
+}
+
+impl SelectedCommitRows {
+    pub fn contains(&self, row: &usize) -> bool {
+        self.range.contains(row) || self.toggled.contains(row)
+    }
+
+    pub fn count(&self) -> usize {
+        self.range.len() + self.toggled.len()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        self.range.clone().chain(self.toggled.iter().copied())
+    }
+}
+
 pub fn commit_range_header(
     count: usize,
     close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -1554,7 +1696,7 @@ pub struct GitGraph {
     /// hidden regardless of whether the table is resizable. `true` means the column is hidden.
     column_visibility: TableRow<bool>,
     selected_entry_idx: Option<usize>,
-    selection_anchor: Option<usize>,
+    commit_selection: CommitLogSelection<usize>,
     commit_range_rows: Vec<CommitRangeRow>,
     hovered_entry_idx: Option<usize>,
     graph_canvas_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -1576,7 +1718,7 @@ pub struct GitGraph {
 
 impl GitGraph {
     fn invalidate_state(&mut self, cx: &mut Context<Self>) {
-        if self.selection_anchor.is_some() {
+        if self.commit_selection != CommitLogSelection::default() {
             self.clear_commit_selection();
         }
         self.graph_data.clear();
@@ -1813,7 +1955,7 @@ impl GitGraph {
             column_widths,
             column_visibility,
             selected_entry_idx: None,
-            selection_anchor: None,
+            commit_selection: CommitLogSelection::default(),
             commit_range_rows: Vec::new(),
             hovered_entry_idx: None,
             graph_canvas_bounds: Rc::new(Cell::new(None)),
@@ -2105,7 +2247,7 @@ impl GitGraph {
                     .copied()
                     .unwrap_or_else(|| accent_colors.0.first().copied().unwrap_or_default());
 
-                let is_selected = selection.as_ref().is_some_and(|rows| rows.contains(&idx));
+                let is_selected = selection.contains(&idx);
                 let is_matched = self.search_state.matches.contains(&commit.data.sha);
                 let column_label = |label: SharedString| {
                     Label::new(label)
@@ -2188,7 +2330,7 @@ impl GitGraph {
 
     fn clear_commit_selection(&mut self) {
         self.selected_entry_idx = None;
-        self.selection_anchor = None;
+        self.commit_selection = CommitLogSelection::default();
         self.commit_range_rows.clear();
         self.selected_commit_diff = None;
         self.selected_commit_diff_stats = None;
@@ -2391,19 +2533,17 @@ impl GitGraph {
         scroll_strategy: ScrollStrategy,
         cx: &mut Context<Self>,
     ) {
-        self.select_entry_with_range(idx, false, scroll_strategy, cx);
+        self.select_entry_with_mode(idx, CommitLogSelectionMode::Single, scroll_strategy, cx);
     }
 
-    fn selected_rows(&self) -> Option<RangeInclusive<usize>> {
-        let end = self.selected_entry_idx?;
-        let anchor = self.selection_anchor.unwrap_or(end);
-        Some(anchor.min(end)..=anchor.max(end))
+    fn selected_rows(&self) -> SelectedCommitRows {
+        self.commit_selection.rows(self.selected_entry_idx, Some)
     }
 
-    fn select_entry_with_range(
+    fn select_entry_with_mode(
         &mut self,
         idx: usize,
-        extend: bool,
+        mode: CommitLogSelectionMode,
         scroll_strategy: ScrollStrategy,
         cx: &mut Context<Self>,
     ) {
@@ -2415,19 +2555,21 @@ impl GitGraph {
             );
             return;
         }
-        let anchor = extend
-            .then(|| self.selection_anchor.or(self.selected_entry_idx))
-            .flatten();
-        if self.selected_entry_idx == Some(idx) && self.selection_anchor == anchor {
+        let (selection, primary) =
+            self.commit_selection
+                .select(self.selected_entry_idx, idx, mode, Some, Some);
+        if self.selected_entry_idx == primary && self.commit_selection == selection {
             return;
         }
 
-        self.selected_entry_idx = Some(idx);
-        self.selection_anchor = anchor;
+        self.selected_entry_idx = primary;
+        self.commit_selection = selection;
         self.commit_range_rows.clear();
         self.selected_commit_diff = None;
         self.selected_commit_diff_stats = None;
         self._commit_diff_task = None;
+        self.selected_commit_message = None;
+        self._selected_commit_message_task = None;
         self.changed_files_expanded_dirs.clear();
         self.changed_files_scroll_handle
             .scroll_to_item(0, ScrollStrategy::Top);
@@ -2436,45 +2578,31 @@ impl GitGraph {
             cx.notify();
         });
 
-        let Some(commit) = self.graph_data.commits.get(idx) else {
-            return;
-        };
-
-        let Some(repository) = self.get_repository(cx) else {
-            return;
-        };
-
-        if let Some(rows) = self
-            .selected_rows()
-            .filter(|rows| rows.start() != rows.end())
+        if let Some(commit) = primary.and_then(|idx| self.graph_data.commits.get(idx))
+            && let Some(repository) = self.get_repository(cx)
         {
-            self.selected_commit_message = None;
-            self._selected_commit_message_task = None;
-            self.load_commit_range(rows, repository, cx);
-            cx.emit(ItemEvent::Edit);
-            cx.notify();
-            return;
-        }
-
-        let commit_message_handle = commit.data.sha;
-        let diff_handle = commit.data.sha.to_string();
-
-        self.load_selected_commit_message(cx, &commit_message_handle, &repository);
-
-        let diff_task =
-            repository.update(cx, |repo, cx| repo.load_commit_diff(diff_handle, false, cx));
-
-        self._commit_diff_task = Some(cx.spawn(async move |this, cx| {
-            if let Ok(diff) = diff_task.await {
-                this.update(cx, |this, cx| {
-                    let stats = compute_diff_stats(&diff);
-                    this.selected_commit_diff = Some(diff);
-                    this.selected_commit_diff_stats = Some(stats);
-                    cx.notify();
-                })
-                .ok();
+            let rows = self.selected_rows();
+            if rows.count() > 1 {
+                self.load_commit_range(rows, repository, cx);
+            } else {
+                let sha = commit.data.sha;
+                self.load_selected_commit_message(cx, &sha, &repository);
+                let diff_task = repository.update(cx, |repo, cx| {
+                    repo.load_commit_diff(sha.to_string(), false, cx)
+                });
+                self._commit_diff_task = Some(cx.spawn(async move |this, cx| {
+                    if let Ok(diff) = diff_task.await {
+                        this.update(cx, |this, cx| {
+                            let stats = compute_diff_stats(&diff);
+                            this.selected_commit_diff = Some(diff);
+                            this.selected_commit_diff_stats = Some(stats);
+                            cx.notify();
+                        })
+                        .ok();
+                    }
+                }));
             }
-        }));
+        }
 
         cx.emit(ItemEvent::Edit);
         cx.notify();
@@ -2482,14 +2610,14 @@ impl GitGraph {
 
     fn load_commit_range(
         &mut self,
-        rows: RangeInclusive<usize>,
+        rows: SelectedCommitRows,
         repository: Entity<Repository>,
         cx: &mut Context<Self>,
     ) {
-        let Some(commits) = self.graph_data.commits.get(rows) else {
-            return;
-        };
-        let commits = commits.to_vec();
+        let commits = rows
+            .iter()
+            .filter_map(|index| self.graph_data.commits.get(index).cloned())
+            .collect::<Vec<_>>();
         self._commit_diff_task = Some(cx.spawn(async move |this, cx| {
             for commit in commits {
                 let sha = commit.data.sha;
@@ -2721,14 +2849,11 @@ impl GitGraph {
     }
 
     fn open_selected_commit_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(rows) = self
-            .selected_rows()
-            .filter(|rows| rows.start() == rows.end())
-        else {
-            return;
-        };
-
-        self.open_commit_view(*rows.start(), window, cx);
+        if let Some(index) = self.selected_entry_idx
+            && self.selected_rows().count() == 1
+        {
+            self.open_commit_view(index, window, cx);
+        }
     }
 
     fn open_commit_view(
@@ -3218,11 +3343,9 @@ impl GitGraph {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        if let Some(rows) = self
-            .selected_rows()
-            .filter(|rows| rows.start() != rows.end())
-        {
-            return self.render_commit_range_panel(rows.count(), window, cx);
+        let selected_count = self.selected_rows().count();
+        if selected_count > 1 {
+            return self.render_commit_range_panel(selected_count, window, cx);
         }
         let Some(selected_idx) = self.selected_entry_idx else {
             return Empty.into_any_element();
@@ -3752,9 +3875,7 @@ impl GitGraph {
                     for visible_row_idx in 0..rows.len() {
                         let absolute_row_idx = first_visible_row + visible_row_idx;
                         let is_hovered = hovered_entry_idx == Some(absolute_row_idx);
-                        let is_selected = selected_rows
-                            .as_ref()
-                            .is_some_and(|rows| rows.contains(&absolute_row_idx));
+                        let is_selected = selected_rows.contains(&absolute_row_idx);
                         let is_context_menu_target =
                             context_menu_target_index == Some(absolute_row_idx);
 
@@ -3867,10 +3988,10 @@ impl GitGraph {
 
         focus_handle.unwrap_or(&self.focus_handle).focus(window, cx);
 
-        let extend = event.modifiers().shift;
-        self.select_entry_with_range(entry_idx, extend, scroll_strategy, cx);
+        let mode = CommitLogSelectionMode::from_modifiers(event.modifiers());
+        self.select_entry_with_mode(entry_idx, mode, scroll_strategy, cx);
 
-        if event.click_count() >= 2 && !extend {
+        if event.click_count() >= 2 && mode == CommitLogSelectionMode::Single {
             self.open_commit_view(entry_idx, window, cx);
         }
     }
@@ -4255,9 +4376,7 @@ impl Render for GitGraph {
                                 .width_config(table_width_config)
                                 .column_filter(table_filter)
                                 .map_row(move |(index, row), window, cx| {
-                                    let is_selected = selected_rows
-                                        .as_ref()
-                                        .is_some_and(|rows| rows.contains(&index));
+                                    let is_selected = selected_rows.contains(&index);
                                     let is_hovered = hovered_entry_idx == Some(index);
                                     let is_context_menu_target =
                                         context_menu_target_index == Some(index);
@@ -4426,7 +4545,12 @@ impl Render for GitGraph {
                     "down" => (current + 1).min(last),
                     _ => return,
                 };
-                this.select_entry_with_range(next, true, ScrollStrategy::Nearest, cx);
+                this.select_entry_with_mode(
+                    next,
+                    CommitLogSelectionMode::Range,
+                    ScrollStrategy::Nearest,
+                    cx,
+                );
                 cx.stop_propagation();
             }))
             .on_action(cx.listener(|this, _: &OpenCommitView, window, cx| {
@@ -7806,7 +7930,7 @@ mod tests {
         });
         cx.run_until_parked();
         git_graph.read_with(&*cx, |graph, _| {
-            assert_eq!(graph.selected_rows(), Some(0..=2));
+            assert!(graph.selected_rows().iter().eq([0, 1, 2]));
             let commits = graph
                 .commit_range_rows
                 .iter()
@@ -7829,14 +7953,45 @@ mod tests {
 
         cx.simulate_keystrokes("shift-up");
         git_graph.read_with(&*cx, |graph, _| {
-            assert_eq!(graph.selected_rows(), Some(0..=1))
+            assert!(graph.selected_rows().iter().eq([0, 1]));
         });
         git_graph.update(cx, |graph, cx| {
             graph.select_entry(1, ScrollStrategy::Nearest, cx)
         });
         cx.run_until_parked();
         git_graph.read_with(&*cx, |graph, _| {
-            assert_eq!(graph.selected_rows(), Some(1..=1));
+            assert!(graph.selected_rows().iter().eq([1]));
+            assert!(graph.commit_range_rows.is_empty());
+        });
+
+        let mut click = gpui::MouseClickEvent::default();
+        click.up.modifiers = Modifiers::secondary_key();
+        let click = ClickEvent::Mouse(click);
+        git_graph.update_in(cx, |graph, window, cx| {
+            graph.select_entry(0, ScrollStrategy::Nearest, cx);
+            graph.handle_entry_click(2, &click, ScrollStrategy::Nearest, None, window, cx);
+        });
+        cx.run_until_parked();
+        git_graph.read_with(&*cx, |graph, _| {
+            assert!(graph.selected_rows().iter().eq([0, 2]));
+            assert!(
+                graph
+                    .commit_range_rows
+                    .iter()
+                    .filter_map(|row| match row {
+                        CommitRangeRow::Commit(sha) => Some(*sha),
+                        _ => None,
+                    })
+                    .eq([0, 2].map(|index| graph.graph_data.commits[index].data.sha))
+            );
+        });
+        git_graph.update_in(cx, |graph, window, cx| {
+            graph.handle_entry_click(2, &click, ScrollStrategy::Nearest, None, window, cx);
+            assert!(graph.selected_rows().iter().eq([0]));
+            assert_eq!(graph.selected_entry_idx, Some(0));
+            graph.handle_entry_click(0, &click, ScrollStrategy::Nearest, None, window, cx);
+            assert_eq!(graph.selected_rows().count(), 0);
+            assert_eq!(graph.selected_entry_idx, None);
             assert!(graph.commit_range_rows.is_empty());
         });
     }

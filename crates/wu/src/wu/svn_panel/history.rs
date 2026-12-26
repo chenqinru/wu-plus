@@ -1,14 +1,11 @@
 use super::*;
 use futures::future::WeakShared;
+use git_ui::git_graph::{CommitLogSelection, CommitLogSelectionMode, SelectedCommitRows};
 use gpui::{
-    DefiniteLength, ListAlignment, ListOffset, ListState, ScrollStrategy, SharedString,
+    ClickEvent, DefiniteLength, ListAlignment, ListOffset, ListState, ScrollStrategy, SharedString,
     UniformListScrollHandle, list, uniform_list,
 };
-use std::{
-    collections::VecDeque,
-    ops::{Range, RangeInclusive},
-    path::Path,
-};
+use std::{collections::VecDeque, ops::Range, path::Path};
 use ui::{
     ColumnWidthConfig, CommonAnimationExt as _, ContextMenu, HighlightedLabel,
     RedistributableColumnsState, Table, TableInteractionState, TableResizeBehavior,
@@ -316,8 +313,8 @@ mod tests {
         log.update_in(cx, |log, window, cx| {
             log.focus.focus(window, cx);
             log.select_row(2, false, window, cx);
-            log.select_row_with_range(0, true, false, window, cx);
-            assert_eq!(log.selected_rows(), Some(0..=2));
+            log.select_row_with_mode(0, CommitLogSelectionMode::Range, false, window, cx);
+            assert!(log.selected_rows().iter().eq([0, 1, 2]));
             assert_eq!(
                 log.commit_range_rows
                     .iter()
@@ -327,10 +324,24 @@ mod tests {
             );
         });
         cx.simulate_keystrokes("shift-down");
-        log.read_with(cx, |log, _| assert_eq!(log.selected_rows(), Some(1..=2)));
+        log.read_with(cx, |log, _| assert!(log.selected_rows().iter().eq([1, 2])));
         log.update_in(cx, |log, window, cx| {
-            log.select_row(1, false, window, cx);
-            assert_eq!(log.selected_rows(), Some(1..=1));
+            let mut click = gpui::MouseClickEvent::default();
+            click.up.modifiers = gpui::Modifiers::secondary_key();
+            let click = ClickEvent::Mouse(click);
+            log.click_row(0, &click, window, cx);
+            log.click_row(1, &click, window, cx);
+            assert!(log.selected_rows().iter().eq([0, 2]));
+            assert!(
+                log.commit_range_rows
+                    .iter()
+                    .filter_map(|row| row.path.map(|_| row.revision))
+                    .eq([12, 5])
+            );
+            log.select_row(0, false, window, cx);
+            assert!(log.selected_rows().iter().eq([0]));
+            log.click_row(0, &click, window, cx);
+            assert!(log.history.selected.is_none());
             assert!(log.commit_range_rows.is_empty());
         });
     }
@@ -1562,7 +1573,7 @@ struct LogView {
     focus: FocusHandle,
     nav_history: Option<ItemNavHistory>,
     history: History,
-    selection_anchor: Option<u64>,
+    commit_selection: CommitLogSelection<u64>,
     commit_range_rows: Vec<HistoryRow>,
     search: Entity<Editor>,
     query: String,
@@ -1631,7 +1642,7 @@ impl LogView {
             focus: cx.focus_handle(),
             nav_history: None,
             history: History::default(),
-            selection_anchor: None,
+            commit_selection: CommitLogSelection::default(),
             commit_range_rows: Vec::new(),
             search,
             query: String::new(),
@@ -1686,14 +1697,17 @@ impl LogView {
                     Ok(page) => {
                         this.history.receive(page, append);
                         if !append {
-                            this.selection_anchor = this.selection_anchor.filter(|revision| {
-                                this.history.selected.is_some()
-                                    && this.revision_row(*revision).is_some()
-                            });
+                            let entries = &this.history.entries;
+                            this.commit_selection
+                                .retain(&mut this.history.selected, |revision| {
+                                    Self::revision_row_in(entries, revision).is_some()
+                                });
                             this.rebuild_commit_range();
                             if this.commit_range_rows.is_empty() && this.history.selected.is_some()
                             {
                                 this.load_stats(window, cx);
+                            } else {
+                                this.cancel_stats();
                             }
                         }
                         this.update_matches();
@@ -1747,29 +1761,30 @@ impl LogView {
     }
 
     fn revision_row(&self, revision: u64) -> Option<usize> {
-        self.history
-            .entries
+        Self::revision_row_in(&self.history.entries, revision)
+    }
+
+    fn revision_row_in(entries: &[Revision], revision: u64) -> Option<usize> {
+        entries
             .binary_search_by(|entry| revision.cmp(&entry.revision))
             .ok()
     }
 
-    fn selected_rows(&self) -> Option<RangeInclusive<usize>> {
-        let end = self.selected_row()?;
-        let anchor = self
-            .selection_anchor
-            .and_then(|revision| self.revision_row(revision))
-            .unwrap_or(end);
-        Some(anchor.min(end)..=anchor.max(end))
+    fn selected_rows(&self) -> SelectedCommitRows {
+        self.commit_selection
+            .rows(self.history.selected, |revision| {
+                self.revision_row(revision)
+            })
     }
 
     fn rebuild_commit_range(&mut self) {
         self.commit_range_rows.clear();
-        if let Some(entries) = self
-            .selected_rows()
-            .filter(|rows| rows.start() != rows.end())
-            .and_then(|rows| self.history.entries.get(rows))
-        {
-            for entry in entries {
+        let rows = self.selected_rows();
+        if rows.count() > 1 {
+            for entry in rows
+                .iter()
+                .filter_map(|index| self.history.entries.get(index))
+            {
                 self.commit_range_rows.push(HistoryRow {
                     revision: entry.revision,
                     path: None,
@@ -1790,13 +1805,13 @@ impl LogView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.select_row_with_range(index, false, scroll, window, cx);
+        self.select_row_with_mode(index, CommitLogSelectionMode::Single, scroll, window, cx);
     }
 
-    fn select_row_with_range(
+    fn select_row_with_mode(
         &mut self,
         index: usize,
-        extend: bool,
+        mode: CommitLogSelectionMode,
         scroll: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1804,18 +1819,22 @@ impl LogView {
         let Some(entry) = self.history.entries.get(index) else {
             return;
         };
-        let anchor = extend
-            .then(|| self.selection_anchor.or(self.history.selected))
-            .flatten();
-        if self.history.selected != Some(entry.revision) || anchor != self.selection_anchor {
-            self.history.selected = Some(entry.revision);
-            self.selection_anchor = anchor;
+        let (selection, primary) = self.commit_selection.select(
+            self.history.selected,
+            entry.revision,
+            mode,
+            |revision| self.revision_row(revision),
+            |index| self.history.entries.get(index).map(|entry| entry.revision),
+        );
+        if self.history.selected != primary || self.commit_selection != selection {
+            self.history.selected = primary;
+            self.commit_selection = selection;
             self.rebuild_commit_range();
             self.range_scroll.scroll_to_item(0, ScrollStrategy::Top);
             self.collapsed_paths.clear();
             self.details_scroll.set_offset(gpui::point(px(0.), px(0.)));
         }
-        if self.commit_range_rows.is_empty() {
+        if self.commit_range_rows.is_empty() && primary.is_some() {
             self.load_stats(window, cx);
         } else {
             self.cancel_stats();
@@ -1827,6 +1846,21 @@ impl LogView {
                 .scroll_to_item(index, ScrollStrategy::Center);
         }
         cx.notify();
+    }
+
+    fn click_row(
+        &mut self,
+        index: usize,
+        event: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus.focus(window, cx);
+        let mode = CommitLogSelectionMode::from_modifiers(event.modifiers());
+        self.select_row_with_mode(index, mode, false, window, cx);
+        if event.click_count() > 1 && mode == CommitLogSelectionMode::Single {
+            self.open_selected_revision(window, cx);
+        }
     }
 
     fn move_match(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -1865,7 +1899,7 @@ impl LogView {
 
     fn close_details(&mut self, cx: &mut Context<Self>) {
         self.history.selected = None;
-        self.selection_anchor = None;
+        self.commit_selection = CommitLogSelection::default();
         self.commit_range_rows.clear();
         self.cancel_stats();
         cx.notify();
@@ -2022,13 +2056,12 @@ impl LogView {
                     ("end" | "up", None) | ("end", Some(_)) => last,
                     _ => 0,
                 };
-                self.select_row_with_range(
-                    index,
-                    event.keystroke.modifiers.shift,
-                    true,
-                    window,
-                    cx,
-                );
+                let mode = if event.keystroke.modifiers.shift {
+                    CommitLogSelectionMode::Range
+                } else {
+                    CommitLogSelectionMode::Single
+                };
+                self.select_row_with_mode(index, mode, true, window, cx);
             }
             _ => return,
         }
@@ -2695,7 +2728,7 @@ impl Render for LogView {
         let row_height = (row_height * scale).round() / scale;
         let selected_row = self.selected_row();
         let selected_rows = self.selected_rows();
-        let selected_count = selected_rows.clone().map_or(0, |rows| rows.count());
+        let selected_count = selected_rows.count();
         let log = cx.weak_entity();
         let table = Table::new(4)
             .interactable(&self.table)
@@ -2709,9 +2742,7 @@ impl Render for LogView {
                     .collect(),
             )
             .map_row(move |(index, row), _, _| {
-                let active = selected_rows
-                    .as_ref()
-                    .is_some_and(|rows| rows.contains(&index));
+                let active = selected_rows.contains(&index);
                 let log = log.clone();
                 let menu_log = log.clone();
                 let row = row
@@ -2723,12 +2754,7 @@ impl Render for LogView {
                     })
                     .on_click(move |event, window, cx| {
                         log.update(cx, |log, cx| {
-                            log.focus.focus(window, cx);
-                            let extend = event.modifiers().shift;
-                            log.select_row_with_range(index, extend, false, window, cx);
-                            if event.click_count() > 1 && !extend {
-                                log.open_selected_revision(window, cx);
-                            }
+                            log.click_row(index, event, window, cx);
                         })
                         .log_err();
                     });
