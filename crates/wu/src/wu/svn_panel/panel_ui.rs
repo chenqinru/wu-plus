@@ -97,28 +97,41 @@ fn change_path_cell(
 }
 
 pub(super) fn path_label(path: &str, deleted: bool) -> impl IntoElement {
-    let path = Path::new(path);
-    let name = path
+    changed_path_label(path, deleted, true, &ChangedFilesQuery::default())
+}
+
+fn changed_path_label(
+    path: &str,
+    deleted: bool,
+    flat: bool,
+    query: &ChangedFilesQuery,
+) -> gpui::Div {
+    let name = Path::new(path)
         .file_name()
         .and_then(|name| name.to_str())
-        .unwrap_or(path.to_str().unwrap_or_default());
-    let parent = path
+        .unwrap_or(path);
+    let parent = Path::new(path)
         .parent()
         .and_then(Path::to_str)
-        .filter(|part| !part.is_empty());
+        .filter(|part| flat && !part.is_empty());
     h_flex()
         .min_w_0()
         .gap_1p5()
         .child(
-            Label::new(name.to_owned())
-                .single_line()
+            query
+                .label(
+                    name.to_owned().into(),
+                    path,
+                    path.len().saturating_sub(name.len()),
+                )
+                .size(LabelSize::Default)
                 .truncate()
-                .when(deleted, Label::strikethrough),
+                .when(deleted, |label| label.strikethrough()),
         )
         .when_some(parent, |row, parent| {
             row.child(
-                Label::new(parent.to_owned())
-                    .size(LabelSize::Small)
+                query
+                    .label(parent.to_owned().into(), path, 0)
                     .color(Color::Muted)
                     .truncate_middle(),
             )
@@ -799,6 +812,9 @@ impl SvnPanel {
                     })
                     .when(!self.history.visible && self.repo().is_some(), |tools| {
                         tools
+                            .when(!self.commit_editor_expanded, |tools| {
+                                tools.child(ChangedFilesSearch::button(&self.changed_files_search))
+                            })
                             .child(self.view_options_menu(cx))
                             .child(SplitButton::new(
                                 ButtonLike::new_rounded_left("svn-select-all")
@@ -1092,8 +1108,12 @@ impl SvnPanel {
                 .child(self.refresh_button(cx))
                 .into_any_element();
         }
-        self.update_change_rows(window);
+        self.update_change_rows(window, cx);
         if self.change_list.rows.is_empty() {
+            let query = self.changed_files_search.read(cx).query(cx);
+            if !query.is_empty() {
+                return query.no_matches().into_any_element();
+            }
             return panel_placeholder(t!("No changes to commit"), false).into_any_element();
         }
         let state = self.change_list.state.clone();
@@ -1141,7 +1161,14 @@ impl SvnPanel {
                     .cursor_pointer()
                     .hover(|row| row.bg(cx.theme().colors().ghost_element_hover))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.focus.focus(window, cx);
+                        this.changed_files_search
+                            .read(cx)
+                            .focus_handle()
+                            .clone()
+                            .focus(window, cx);
+                        if !this.changed_files_search.read(cx).query(cx).is_empty() {
+                            return;
+                        }
                         if !this.collapsed_groups.insert(section) {
                             this.collapsed_groups.remove(&section);
                         }
@@ -1302,7 +1329,11 @@ impl SvnPanel {
                 }))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
-                    this.focus.focus(window, cx);
+                    this.changed_files_search
+                        .read(cx)
+                        .focus_handle()
+                        .clone()
+                        .focus(window, cx);
                     this.select_paths(paths.iter().cloned(), !all, cx);
                 })),
         )
@@ -1329,6 +1360,8 @@ impl SvnPanel {
         let hover = colors.ghost_element_hover;
         let visible_path = path.clone();
         let versioned = change.is_some();
+        let query = self.changed_files_search.read(cx).query(cx);
+        let searching = !query.is_empty();
         let row = h_flex()
             .id(format!("svn-dir-{id}"))
             .w_full()
@@ -1340,11 +1373,20 @@ impl SvnPanel {
             .cursor_pointer()
             .border_1()
             .border_r_2()
-            .border_color(if active && self.focus.is_focused(window) {
-                colors.panel_focused_border
-            } else {
-                gpui::transparent_black()
-            })
+            .border_color(
+                if active
+                    && (self.focus.is_focused(window)
+                        || self
+                            .changed_files_search
+                            .read(cx)
+                            .focus_handle()
+                            .is_focused(window))
+                {
+                    colors.panel_focused_border
+                } else {
+                    gpui::transparent_black()
+                },
+            )
             .when(active, |row| row.bg(colors.ghost_element_selected))
             .hover(move |row| row.bg(hover))
             .tooltip(Tooltip::text(path.clone()))
@@ -1359,21 +1401,30 @@ impl SvnPanel {
                 })
                 .size(IconSize::Small)
                 .color(Color::Muted),
-                Label::new(name.to_owned()).single_line().truncate().when(
-                    change
-                        .is_some_and(|entry| matches!(entry.item.as_str(), "missing" | "deleted")),
-                    Label::strikethrough,
-                ),
+                query
+                    .label(name.to_owned().into(), &path, path.len() - name.len())
+                    .size(LabelSize::Default)
+                    .truncate()
+                    .when(
+                        change.is_some_and(|entry| {
+                            matches!(entry.item.as_str(), "missing" | "deleted")
+                        }),
+                        |label| label.strikethrough(),
+                    ),
             ))
             .when_some(change, |row, entry| row.child(status_icon(entry.label())))
             .children(self.selection_checkbox(format!("svn-dir-select-{id}"), paths, cx))
             .on_click(cx.listener(move |this, _, window, cx| {
-                this.focus.focus(window, cx);
+                this.changed_files_search
+                    .read(cx)
+                    .focus_handle()
+                    .clone()
+                    .focus(window, cx);
                 this.focus_directory(
                     section,
                     visible_path.clone(),
                     versioned,
-                    Some(!collapsed),
+                    (!searching).then_some(!collapsed),
                     cx,
                 );
             }));
@@ -1458,7 +1509,14 @@ impl SvnPanel {
         let active = self.active_directory.is_none() && self.active_path.as_ref() == Some(&path);
         let colors = cx.theme().colors();
         let info = cx.theme().status().info;
-        let focused = active && self.focus.is_focused(window);
+        let focused = active
+            && (self.focus.is_focused(window)
+                || self
+                    .changed_files_search
+                    .read(cx)
+                    .focus_handle()
+                    .is_focused(window));
+        let query = self.changed_files_search.read(cx).query(cx);
         let panel = cx.weak_entity();
         let mut details = vec![path.clone()];
         for label in [
@@ -1532,13 +1590,11 @@ impl SvnPanel {
                 depth,
                 None,
                 status_icon(change.label()),
-                path_label(
-                    if tree {
-                        path.rsplit('/').next().unwrap_or(&path)
-                    } else {
-                        &path
-                    },
+                changed_path_label(
+                    &path,
                     matches!(change.item.as_str(), "deleted" | "missing"),
+                    !tree,
+                    &query,
                 ),
             ))
             .when_some(lock_details, |row, lock_details| {
@@ -1597,7 +1653,11 @@ impl SvnPanel {
                         .tooltip(Tooltip::text(t!("Include in SVN Commit")))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
-                            this.focus.focus(window, cx);
+                            this.changed_files_search
+                                .read(cx)
+                                .focus_handle()
+                                .clone()
+                                .focus(window, cx);
                             this.select_change(path.clone(), !checked, cx)
                         })),
                 )
@@ -1610,7 +1670,11 @@ impl SvnPanel {
                         || change.item == "external"
                         || change.can_view_diff() && !change.conflicted()
                     {
-                        this.focus.focus(window, cx);
+                        this.changed_files_search
+                            .read(cx)
+                            .focus_handle()
+                            .clone()
+                            .focus(window, cx);
                     }
                     this.activate_change(change.clone(), window, cx);
                 }
@@ -1670,7 +1734,12 @@ impl SvnPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.focus.is_focused(window)
+        if !(self.focus.is_focused(window)
+            || self
+                .changed_files_search
+                .read(cx)
+                .focus_handle()
+                .is_focused(window))
             || self.busy
             || self.history.visible
             || self.commit_editor_expanded
@@ -1692,7 +1761,8 @@ impl SvnPanel {
         if !matches!(key, "up" | "down" | "left" | "right" | "enter" | "space") {
             return;
         }
-        self.update_change_rows(window);
+        self.update_change_rows(window, cx);
+        let searching = !self.changed_files_search.read(cx).query(cx).is_empty();
         let rows = &self.change_list.rows;
         let current = rows.iter().position(|entry| match entry {
             Row::Change { path, .. } => {
@@ -1762,7 +1832,13 @@ impl SvnPanel {
                     let checked = paths.iter().all(|path| self.selected_paths.contains(path));
                     self.select_paths(paths.iter().cloned(), !checked, cx);
                 } else {
-                    self.focus_directory(*section, path.clone(), change.is_some(), next, cx);
+                    self.focus_directory(
+                        *section,
+                        path.clone(),
+                        change.is_some(),
+                        if searching { None } else { next },
+                        cx,
+                    );
                 }
             }
             Row::Section { .. } => return,
@@ -2015,19 +2091,35 @@ impl Render for SvnPanel {
                 panel
                     .child(self.history_tabs(cx))
                     .children(self.repository_section(window, cx))
-                    .when(self.repo().is_some(), |panel| panel.child(self.toolbar(cx)))
-                    .when(
-                        self.history.visible || !self.commit_editor_expanded,
-                        |panel| {
+                    .map(|panel| {
+                        if self.history.visible {
+                            let panel = panel
+                                .when(self.repo().is_some(), |panel| panel.child(self.toolbar(cx)));
                             if let Some(placeholder) = self.workspace_placeholder(cx) {
                                 return panel.child(placeholder);
                             }
-                            if self.history.visible {
-                                return panel.child(self.render_history(window, cx));
-                            }
-                            panel.child(self.render_changes(window, cx))
-                        },
-                    )
+                            return panel.child(self.render_history(window, cx));
+                        }
+                        if self.commit_editor_expanded {
+                            return panel.when(self.repo().is_some(), |panel| {
+                                panel.child(self.toolbar(cx))
+                            });
+                        }
+                        panel.child(
+                            ChangedFilesSearch::scope(v_flex(), &self.changed_files_search, cx)
+                                .flex_1()
+                                .min_h_0()
+                                .when(self.repo().is_some(), |panel| panel.child(self.toolbar(cx)))
+                                .children(ChangedFilesSearch::popup(&self.changed_files_search, cx))
+                                .map(|panel| {
+                                    if let Some(placeholder) = self.workspace_placeholder(cx) {
+                                        panel.child(placeholder)
+                                    } else {
+                                        panel.child(self.render_changes(window, cx))
+                                    }
+                                }),
+                        )
+                    })
                     .when(!self.history.visible, |panel| {
                         panel.children(self.footer(window, cx))
                     })

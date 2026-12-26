@@ -14,6 +14,7 @@ use editor::Editor;
 use extension_host::ExtensionStore;
 use futures::{FutureExt as _, future::Shared};
 use git::status::{GitSummary, TrackedSummary};
+use git_ui::git_graph::{ChangedFilesQuery, ChangedFilesSearch};
 use gpui::{
     Action, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
     PromptLevel, ScrollHandle, Subscription, Task, TaskExt as _, WeakEntity, Window, actions, px,
@@ -392,6 +393,7 @@ pub(super) struct SvnPanel {
     focus: FocusHandle,
     position: DockPosition,
     change_list: changes_view::ChangeList,
+    changed_files_search: Entity<ChangedFilesSearch>,
     repositories_scroll: ScrollHandle,
     history: history::PanelHistory,
     history_requests: history::Requests,
@@ -584,6 +586,10 @@ impl SvnPanel {
             focus: cx.focus_handle(),
             position: DockPosition::Left,
             change_list: changes_view::ChangeList::default(),
+            changed_files_search: ChangedFilesSearch::new(window, cx, |panel| {
+                panel.change_list.invalidate();
+                panel.change_list.scroll_to_top();
+            }),
             repositories_scroll: ScrollHandle::new(),
             history: history::PanelHistory::default(),
             history_requests: history::Requests::default(),

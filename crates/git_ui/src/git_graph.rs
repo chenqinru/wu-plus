@@ -268,6 +268,10 @@ impl ChangedFilesSearch {
         self.editor.focus_handle(cx).is_focused(window)
     }
 
+    pub fn focus_handle(&self) -> &FocusHandle {
+        &self.focus
+    }
+
     fn open(&mut self, initial: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
         self.active = true;
         self.editor.update(cx, |editor, cx| {

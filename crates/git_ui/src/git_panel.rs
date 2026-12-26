@@ -7,6 +7,7 @@ use crate::commit_context_menu::{
 use crate::commit_modal::CommitModal;
 use crate::commit_tooltip::{CommitAvatar, CommitTooltip};
 use crate::commit_view::{CommitView, open_file_at_commit};
+use crate::git_graph::{ChangedFilesQuery, ChangedFilesSearch};
 use crate::git_panel_settings::GitPanelScrollbarAccessor;
 use crate::history_graph::{GraphPalette, HistoryGraph};
 use crate::project_diff::{DeployBranchDiff, Diff, ProjectDiff};
@@ -1490,6 +1491,7 @@ pub struct GitPanel {
     conflicted_staged_count: usize,
     add_coauthors: bool,
     entries: Vec<GitListEntry>,
+    changed_files_search: Entity<ChangedFilesSearch>,
     collapsed_sections: HashSet<Section>,
     repositories_collapsed: bool,
     view_mode: GitPanelViewMode,
@@ -1800,6 +1802,10 @@ impl GitPanel {
                 conflicted_staged_count: 0,
                 add_coauthors: true,
                 entries: Vec::new(),
+                changed_files_search: ChangedFilesSearch::new(window, cx, |panel| {
+                    panel.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
+                    panel.mark_range_gesture = None;
+                }),
                 collapsed_sections: HashSet::default(),
                 repositories_collapsed: false,
                 view_mode: GitPanelViewMode::from_settings(cx),
@@ -2112,7 +2118,7 @@ impl GitPanel {
     /// Extends or shrinks the live shift-range: marks become the gesture's
     /// base set plus everything between the gesture's anchor and `target_ix`.
     /// `origin_ix` anchors a new gesture when none is active.
-    fn apply_range_gesture(&mut self, origin_ix: usize, target_ix: usize) {
+    fn apply_range_gesture(&mut self, origin_ix: usize, target_ix: usize, cx: &App) {
         if self.mark_range_gesture.is_none() {
             self.mark_range_gesture = Some(MarkRangeGesture {
                 anchor_ix: origin_ix,
@@ -2126,7 +2132,27 @@ impl GitPanel {
         let anchor_ix = gesture.anchor_ix;
         self.marked_entries = gesture.base_files.clone();
         self.marked_directories = gesture.base_directories.clone();
-        self.mark_range(anchor_ix, target_ix);
+        let query = self.changed_files_search.read(cx).query(cx);
+        if query.is_empty() {
+            self.mark_range(anchor_ix, target_ix);
+        } else {
+            let matching = self.matching_change_indices(&query);
+            let anchor = if matching.contains(&anchor_ix) {
+                anchor_ix
+            } else {
+                target_ix
+            };
+            for index in matching {
+                if (anchor.min(target_ix)..=anchor.max(target_ix)).contains(&index)
+                    && self
+                        .entries
+                        .get(index)
+                        .is_some_and(|entry| entry.status_entry().is_some())
+                {
+                    self.mark_row(index);
+                }
+            }
+        }
     }
 
     pub fn select_entry_by_path(
@@ -2332,7 +2358,9 @@ impl GitPanel {
 
         if self.commit_editor.read(cx).is_focused(window) {
             dispatch_context.add("CommitEditor");
-        } else if self.focus_handle.contains_focused(window, cx) || self.context_menu.is_some() {
+        } else if !self.changed_files_search.read(cx).is_editing(window, cx)
+            && (self.focus_handle.contains_focused(window, cx) || self.context_menu.is_some())
+        {
             // Preserve the panel's list context while a context menu is open.
             // Its focus handle may not appear as a descendant of the panel
             // until the next frame, so `FocusHandle::contains_focused` would
@@ -2367,12 +2395,19 @@ impl GitPanel {
             return;
         };
 
-        let visible_index = match &self.view_mode {
-            GitPanelViewMode::Flat => Some(selected_entry),
-            GitPanelViewMode::Tree(state) => state
-                .logical_indices
+        let query = self.changed_files_search.read(cx).query(cx);
+        let visible_index = if !query.is_empty() {
+            self.matching_change_indices(&query)
                 .iter()
-                .position(|&ix| ix == selected_entry),
+                .position(|&index| index == selected_entry)
+        } else {
+            match &self.view_mode {
+                GitPanelViewMode::Flat => Some(selected_entry),
+                GitPanelViewMode::Tree(state) => state
+                    .logical_indices
+                    .iter()
+                    .position(|&ix| ix == selected_entry),
+            }
         };
 
         if let Some(visible_index) = visible_index {
@@ -2483,6 +2518,9 @@ impl GitPanel {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.select_matching_change(true, false, false, cx) {
+            return;
+        }
         let is_selectable = |index| {
             self.entries
                 .get(index)
@@ -2515,6 +2553,9 @@ impl GitPanel {
     ) {
         if self.active_tab == GitPanelTab::History {
             self.select_previous_history_entry(cx);
+            return;
+        }
+        if self.select_matching_change(false, true, window.modifiers().shift, cx) {
             return;
         }
 
@@ -2579,7 +2620,7 @@ impl GitPanel {
 
         if window.modifiers().shift {
             let target_ix = candidate.unwrap_or(selected_entry);
-            self.apply_range_gesture(selected_entry, target_ix);
+            self.apply_range_gesture(selected_entry, target_ix, cx);
         } else {
             self.mark_range_gesture = None;
         }
@@ -2594,6 +2635,9 @@ impl GitPanel {
     fn select_next(&mut self, _: &menu::SelectNext, window: &mut Window, cx: &mut Context<Self>) {
         if self.active_tab == GitPanelTab::History {
             self.select_next_history_entry(cx);
+            return;
+        }
+        if self.select_matching_change(true, true, window.modifiers().shift, cx) {
             return;
         }
 
@@ -2663,7 +2707,7 @@ impl GitPanel {
 
         if window.modifiers().shift {
             let target_ix = candidate.unwrap_or(selected_entry);
-            self.apply_range_gesture(selected_entry, target_ix);
+            self.apply_range_gesture(selected_entry, target_ix, cx);
         } else {
             self.mark_range_gesture = None;
         }
@@ -2676,6 +2720,9 @@ impl GitPanel {
     }
 
     fn select_last(&mut self, _: &menu::SelectLast, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.select_matching_change(false, false, false, cx) {
+            return;
+        }
         if self.entries.last().is_some() {
             self.mark_range_gesture = None;
             self.selected_entry = Some(self.entries.len() - 1);
@@ -2787,7 +2834,15 @@ impl GitPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.focus_handle.focus(window, cx);
+        if self.active_tab == GitPanelTab::Changes && !self.commit_editor_expanded {
+            self.changed_files_search
+                .read(cx)
+                .focus_handle()
+                .clone()
+                .focus(window, cx);
+        } else {
+            self.focus_handle.focus(window, cx);
+        }
         self.select_first_entry_if_none(window, cx);
     }
 
@@ -6139,6 +6194,86 @@ impl GitPanel {
             .collect()
     }
 
+    fn matching_change_indices(&self, query: &ChangedFilesQuery) -> Vec<usize> {
+        let mut section = None;
+        let mut directories: Vec<(usize, usize)> = Vec::new();
+        let mut visible = vec![false; self.entries.len()];
+        for (index, row) in self.entries.iter().enumerate() {
+            match row {
+                GitListEntry::Header(_) => {
+                    section = Some(index);
+                    directories.clear();
+                }
+                GitListEntry::EmptySection(_) => {}
+                _ => {
+                    while directories
+                        .last()
+                        .is_some_and(|&(_, depth)| depth >= row.depth())
+                    {
+                        directories.pop();
+                    }
+                    if row.directory_entry().is_some() {
+                        directories.push((index, row.depth()));
+                    } else if row
+                        .status_entry()
+                        .is_some_and(|file| query.matches(file.repo_path.as_unix_str()))
+                    {
+                        visible[index] = true;
+                        if let Some(section) = section {
+                            visible[section] = true;
+                        }
+                        for &(directory, _) in directories.iter().rev() {
+                            if visible[directory] {
+                                break;
+                            }
+                            visible[directory] = true;
+                        }
+                    }
+                }
+            }
+        }
+        visible
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, visible)| visible.then_some(index))
+            .collect()
+    }
+
+    fn select_matching_change(
+        &mut self,
+        forward: bool,
+        from_selection: bool,
+        extend: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let query = self.changed_files_search.read(cx).query(cx);
+        if query.is_empty() {
+            return false;
+        }
+        let selected = self.selected_entry.filter(|_| from_selection);
+        let matching = self.matching_change_indices(&query);
+        let mut files = matching.into_iter().filter(|&index| {
+            self.entries
+                .get(index)
+                .is_some_and(|entry| entry.status_entry().is_some())
+        });
+        let next = if forward {
+            files.find(|&index| selected.is_none_or(|selected| index > selected))
+        } else {
+            files.rfind(|&index| selected.is_none_or(|selected| index < selected))
+        };
+        if let Some(index) = next {
+            if extend {
+                self.apply_range_gesture(selected.unwrap_or(index), index, cx);
+            } else {
+                self.mark_range_gesture = None;
+            }
+            self.selected_entry = Some(index);
+            self.scroll_to_selected_entry(cx);
+        }
+        true
+    }
+
     fn toggle_section_collapsed(
         &mut self,
         section: Section,
@@ -6430,15 +6565,14 @@ impl GitPanel {
 
     /// Computes tree indentation depths for visible entries in the given range.
     /// Used by indent guides to render vertical connector lines in tree view.
-    fn compute_visible_depths(&self, range: Range<usize>) -> SmallVec<[usize; 64]> {
-        let GitPanelViewMode::Tree(state) = &self.view_mode else {
-            return SmallVec::new();
-        };
-
+    fn compute_visible_depths(
+        &self,
+        range: Range<usize>,
+        visible_indices: &[usize],
+    ) -> SmallVec<[usize; 64]> {
         range
             .map(|ix| {
-                state
-                    .logical_indices
+                visible_indices
                     .get(ix)
                     .and_then(|&entry_ix| self.entries.get(entry_ix))
                     .map_or(0, |entry| entry.depth())
@@ -6853,6 +6987,9 @@ impl GitPanel {
                 .child(
                     h_flex()
                         .gap_1()
+                        .when(!self.commit_editor_expanded, |tools| {
+                            tools.child(ChangedFilesSearch::button(&self.changed_files_search))
+                        })
                         .child(self.render_view_options_menu("view_options_menu"))
                         .child(self.render_git_changes_actions_button(cx)),
                 ),
@@ -9108,10 +9245,19 @@ impl GitPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let (is_tree_view, entry_count) = match &self.view_mode {
-            GitPanelViewMode::Tree(state) => (true, state.logical_indices.len()),
-            GitPanelViewMode::Flat => (false, self.visible_flat_entry_indices().len()),
+        let query = self.changed_files_search.read(cx).query(cx);
+        let searching = !query.is_empty();
+        let is_tree_view = matches!(self.view_mode, GitPanelViewMode::Tree(_));
+        let visible_indices: Rc<[usize]> = if searching {
+            self.matching_change_indices(&query).into()
+        } else {
+            match &self.view_mode {
+                GitPanelViewMode::Tree(state) => state.logical_indices.as_slice().into(),
+                GitPanelViewMode::Flat => self.visible_flat_entry_indices().into(),
+            }
         };
+        let entry_count = visible_indices.len();
+        let indent_indices = visible_indices.clone();
         let repo = repo.downgrade();
 
         v_flex()
@@ -9119,6 +9265,9 @@ impl GitPanel {
             .size_full()
             .overflow_hidden()
             .relative()
+            .when(searching && entry_count == 0, |panel| {
+                panel.child(query.no_matches())
+            })
             .child(
                 h_flex()
                     .flex_1()
@@ -9137,18 +9286,7 @@ impl GitPanel {
 
                                 let mut items = Vec::with_capacity(range.end - range.start);
 
-                                let visible_flat_entry_indices =
-                                    matches!(this.view_mode, GitPanelViewMode::Flat)
-                                        .then(|| this.visible_flat_entry_indices());
-                                for ix in range.into_iter().filter_map(|ix| match &this.view_mode {
-                                    GitPanelViewMode::Tree(state) => {
-                                        state.logical_indices.get(ix).copied()
-                                    }
-                                    GitPanelViewMode::Flat => visible_flat_entry_indices
-                                        .as_ref()
-                                        .and_then(|indices| indices.get(ix))
-                                        .copied(),
-                                }) {
+                                for ix in range.filter_map(|ix| visible_indices.get(ix).copied()) {
                                     match &this.entries.get(ix) {
                                         Some(GitListEntry::Status(entry)) => {
                                             items.push(this.render_status_entry(
@@ -9158,6 +9296,7 @@ impl GitPanel {
                                                 has_write_access,
                                                 repo,
                                                 window,
+                                                &query,
                                                 cx,
                                             ));
                                         }
@@ -9169,6 +9308,7 @@ impl GitPanel {
                                                 has_write_access,
                                                 repo,
                                                 window,
+                                                &query,
                                                 cx,
                                             ));
                                         }
@@ -9178,6 +9318,7 @@ impl GitPanel {
                                                 entry,
                                                 has_write_access,
                                                 window,
+                                                &query,
                                                 cx,
                                             ));
                                         }
@@ -9187,6 +9328,7 @@ impl GitPanel {
                                                 header,
                                                 has_write_access,
                                                 window,
+                                                searching,
                                                 cx,
                                             ));
                                         }
@@ -9206,8 +9348,8 @@ impl GitPanel {
                                     .with_left_offset(INDENT_GUIDE_LEFT_OFFSET)
                                     .with_compute_indents_fn(
                                         cx.entity(),
-                                        |this, range, _window, _cx| {
-                                            this.compute_visible_depths(range)
+                                        move |this, range, _window, _cx| {
+                                            this.compute_visible_depths(range, &indent_indices)
                                         },
                                     ),
                             )
@@ -9215,7 +9357,11 @@ impl GitPanel {
                         .group("entries")
                         .size_full()
                         .flex_grow_1()
-                        .with_width_from_item(self.max_width_item_index)
+                        .with_width_from_item(if searching {
+                            None
+                        } else {
+                            self.max_width_item_index
+                        })
                         .track_scroll(&self.scroll_handle),
                     )
                     .on_mouse_down(
@@ -9237,10 +9383,6 @@ impl GitPanel {
             )
     }
 
-    fn entry_label(&self, label: impl Into<SharedString>, color: Color) -> Label {
-        Label::new(label.into()).single_line().color(color)
-    }
-
     fn list_item_height(&self) -> Rems {
         rems(1.75)
     }
@@ -9251,6 +9393,7 @@ impl GitPanel {
         header: &GitHeaderEntry,
         has_write_access: bool,
         _window: &Window,
+        searching: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
         let id: ElementId = ElementId::Name(format!("header_{}", ix).into());
@@ -9261,7 +9404,7 @@ impl GitPanel {
         let checkbox_weak = weak.clone();
         let stage_intent = StageIntent::for_section(section);
         let toggle_state = stage_intent.checkbox_state(|| self.header_state(header.header));
-        let is_collapsed = self.collapsed_sections.contains(&section);
+        let is_collapsed = !searching && self.collapsed_sections.contains(&section);
 
         let all_conflicts_resolved = section == Section::Conflict
             && self.conflicted_count > 0
@@ -9377,11 +9520,13 @@ impl GitPanel {
                         }
                     }),
             )
-            .on_click(move |_, window, cx| {
-                weak.update(cx, |this, cx| {
-                    this.toggle_section_collapsed(section, window, cx);
+            .when(!searching, |row| {
+                row.on_click(move |_, window, cx| {
+                    weak.update(cx, |this, cx| {
+                        this.toggle_section_collapsed(section, window, cx);
+                    })
+                    .ok();
                 })
-                .ok();
             })
             .into_any_element()
     }
@@ -9584,6 +9729,7 @@ impl GitPanel {
         has_write_access: bool,
         repo: &Repository,
         window: &Window,
+        query: &ChangedFilesQuery,
         cx: &Context<Self>,
     ) -> AnyElement {
         let settings = GitPanelSettings::get_global(cx);
@@ -9714,8 +9860,17 @@ impl GitPanel {
             .map(|this| {
                 if tree_view {
                     this.pl(px(depth as f32 * TREE_INDENT)).child(
-                        self.entry_label(display_name, label_color)
-                            .when(status.is_deleted(), Label::strikethrough)
+                        query
+                            .label(
+                                display_name.into(),
+                                entry.repo_path.as_unix_str(),
+                                entry.repo_path.as_unix_str().len().saturating_sub(
+                                    entry.repo_path.file_name().map_or(0, str::len),
+                                ),
+                            )
+                            .size(LabelSize::Default)
+                            .color(label_color)
+                            .when(status.is_deleted(), |label| label.strikethrough())
                             .truncate(),
                     )
                 } else {
@@ -9727,6 +9882,8 @@ impl GitPanel {
                         path_style,
                         git_path_style,
                         status.is_deleted(),
+                        query,
+                        entry.repo_path.as_unix_str(),
                     ))
                 }
             });
@@ -9742,9 +9899,16 @@ impl GitPanel {
             .gap_1p5()
             .border_1()
             .border_r_2()
-            .when(selected && self.focus_handle.is_focused(window), |el| {
-                el.border_color(cx.theme().colors().panel_focused_border)
-            })
+            .when(
+                selected
+                    && (self.focus_handle.is_focused(window)
+                        || self
+                            .changed_files_search
+                            .read(cx)
+                            .focus_handle()
+                            .is_focused(window)),
+                |el| el.border_color(cx.theme().colors().panel_focused_border),
+            )
             .bg(base_bg)
             .hover(|s| s.bg(hover_bg))
             .active(|s| s.bg(active_bg))
@@ -9820,7 +9984,7 @@ impl GitPanel {
                 cx.listener(move |this, event: &ClickEvent, window, cx| {
                     if event.modifiers().shift {
                         let anchor_ix = this.selected_entry.unwrap_or(ix);
-                        this.apply_range_gesture(anchor_ix, ix);
+                        this.apply_range_gesture(anchor_ix, ix, cx);
                         this.selected_entry = Some(ix);
                         cx.notify();
                     } else if event.modifiers().secondary() {
@@ -9857,6 +10021,7 @@ impl GitPanel {
         entry: &GitTreeDirEntry,
         has_write_access: bool,
         window: &Window,
+        query: &ChangedFilesQuery,
         cx: &Context<Self>,
     ) -> AnyElement {
         let selected = self.selected_entry == Some(ix);
@@ -9894,18 +10059,19 @@ impl GitPanel {
 
         let settings = GitPanelSettings::get_global(cx);
         let folder_indicator = settings.folder_indicator;
+        let expanded = entry.expanded || !query.is_empty();
         let folder_indicators = FileIcons::get_folder_indicators(
             folder_indicator,
-            entry.expanded,
+            expanded,
             entry.key.path.as_std_path(),
             cx,
         );
-        let fallback_chevron = if entry.expanded {
+        let fallback_chevron = if expanded {
             IconName::ChevronDown
         } else {
             IconName::ChevronRight
         };
-        let fallback_folder_icon = if entry.expanded {
+        let fallback_folder_icon = if expanded {
             IconName::FolderOpen
         } else {
             IconName::Folder
@@ -9956,7 +10122,22 @@ impl GitPanel {
                 }
                 indicators
             }))
-            .child(self.entry_label(entry.name.clone(), label_color).truncate());
+            .child(
+                query
+                    .label(
+                        entry.name.clone(),
+                        entry.key.path.as_unix_str(),
+                        entry
+                            .key
+                            .path
+                            .as_unix_str()
+                            .len()
+                            .saturating_sub(entry.name.len()),
+                    )
+                    .size(LabelSize::Default)
+                    .color(label_color)
+                    .truncate(),
+            );
 
         h_flex()
             .id(id)
@@ -9969,9 +10150,16 @@ impl GitPanel {
             .justify_between()
             .border_1()
             .border_r_2()
-            .when(selected && self.focus_handle.is_focused(window), |el| {
-                el.border_color(cx.theme().colors().panel_focused_border)
-            })
+            .when(
+                selected
+                    && (self.focus_handle.is_focused(window)
+                        || self
+                            .changed_files_search
+                            .read(cx)
+                            .focus_handle()
+                            .is_focused(window)),
+                |el| el.border_color(cx.theme().colors().panel_focused_border),
+            )
             .bg(base_bg)
             .hover(|s| s.bg(hover_bg))
             .active(|s| s.bg(active_bg))
@@ -10025,7 +10213,7 @@ impl GitPanel {
                 cx.listener(move |this, event: &ClickEvent, window, cx| {
                     if event.modifiers().shift {
                         let anchor_ix = this.selected_entry.unwrap_or(ix);
-                        this.apply_range_gesture(anchor_ix, ix);
+                        this.apply_range_gesture(anchor_ix, ix, cx);
                         this.selected_entry = Some(ix);
                         cx.notify();
                     } else if event.modifiers().secondary() {
@@ -10033,7 +10221,11 @@ impl GitPanel {
                     } else {
                         this.clear_marks();
                         this.selected_entry = Some(ix);
-                        this.toggle_directory(&key, window, cx);
+                        if this.changed_files_search.read(cx).query(cx).is_empty() {
+                            this.toggle_directory(&key, window, cx);
+                        } else {
+                            cx.notify();
+                        }
                     }
                 })
             })
@@ -10056,10 +10248,13 @@ impl GitPanel {
         path_style: PathStyle,
         git_path_style: GitPathStyle,
         strikethrough: bool,
+        query: &ChangedFilesQuery,
+        repo_path: &str,
     ) -> Div {
         let file_name_first = git_path_style == GitPathStyle::FileNameFirst;
         let file_path_first = git_path_style == GitPathStyle::FilePathFirst;
 
+        let file_start = repo_path.len().saturating_sub(file_name.len());
         let file_name = format!("{} ", file_name);
 
         h_flex()
@@ -10068,8 +10263,11 @@ impl GitPanel {
             .when(file_path_first, |this| this.flex_row_reverse())
             .child(
                 div().flex_none().child(
-                    self.entry_label(file_name, label_color)
-                        .when(strikethrough, Label::strikethrough),
+                    query
+                        .label(file_name.into(), repo_path, file_start)
+                        .size(LabelSize::Default)
+                        .color(label_color)
+                        .when(strikethrough, |label| label.strikethrough()),
                 ),
             )
             .when_some(directory, |this, dir| {
@@ -10080,9 +10278,12 @@ impl GitPanel {
                 };
 
                 this.child(
-                    self.entry_label(path_name, path_color)
+                    query
+                        .label(path_name.into(), repo_path, 0)
+                        .size(LabelSize::Default)
+                        .color(path_color)
                         .truncate_start()
-                        .when(strikethrough, Label::strikethrough),
+                        .when(strikethrough, |label| label.strikethrough()),
                 )
             })
     }
@@ -10223,6 +10424,7 @@ impl GitPanel {
             return;
         };
         let repo = repo.read(cx);
+        let query = self.changed_files_search.read(cx).query(cx);
         // Conflicts only change staging via their own explicit controls; a
         // range sweep must neither mark them resolved nor un-resolve them.
         let entries = self
@@ -10231,6 +10433,7 @@ impl GitPanel {
             .unwrap_or_default()
             .iter()
             .filter_map(|entry| entry.status_entry().cloned())
+            .filter(|entry| query.matches(entry.repo_path.as_unix_str()))
             .filter(|entry| !repo.had_conflict_on_last_merge_head_change(&entry.repo_path))
             .collect::<Vec<_>>();
         self.change_file_stage(stage, entries, cx);
@@ -10365,22 +10568,40 @@ impl Render for GitPanel {
                             .when(!self.commit_editor_expanded, |this| {
                                 this.children(self.render_repositories_section(cx))
                             })
-                            .children(self.render_changes_header(window, cx))
-                            .when(!self.commit_editor_expanded, |this| {
-                                this.map(|this| {
-                                    if let Some(repo) = self.active_repository.clone()
-                                        && has_entries
-                                    {
-                                        this.child(self.render_entries(
-                                            has_write_access,
-                                            repo,
-                                            window,
-                                            cx,
-                                        ))
-                                    } else {
-                                        this.child(self.render_empty_state(cx).into_any_element())
-                                    }
-                                })
+                            .map(|this| {
+                                if self.commit_editor_expanded {
+                                    return this.children(self.render_changes_header(window, cx));
+                                }
+                                this.child(
+                                    ChangedFilesSearch::scope(
+                                        v_flex(),
+                                        &self.changed_files_search,
+                                        cx,
+                                    )
+                                    .flex_1()
+                                    .min_h_0()
+                                    .children(self.render_changes_header(window, cx))
+                                    .children(ChangedFilesSearch::popup(
+                                        &self.changed_files_search,
+                                        cx,
+                                    ))
+                                    .map(|this| {
+                                        if let Some(repo) = self.active_repository.clone()
+                                            && has_entries
+                                        {
+                                            this.child(self.render_entries(
+                                                has_write_access,
+                                                repo,
+                                                window,
+                                                cx,
+                                            ))
+                                        } else {
+                                            this.child(
+                                                self.render_empty_state(cx).into_any_element(),
+                                            )
+                                        }
+                                    }),
+                                )
                             })
                             .children(self.render_footer(window, cx))
                             .when(self.amend_pending, |this| {
@@ -14818,6 +15039,20 @@ mod tests {
                 src_descendants
                     .iter()
                     .any(|entry| entry.repo_path == repo_path("src/utils.rs"))
+            );
+            let query = ChangedFilesQuery::from_text("SRC/MAIN");
+            let found = panel.matching_change_indices(&query);
+            assert!(
+                found
+                    .iter()
+                    .filter_map(|&index| panel.entries[index].repo_path())
+                    .map(|path| path.as_unix_str())
+                    .eq(["src", "src/main.rs"])
+            );
+            assert!(
+                panel
+                    .matching_change_indices(&ChangedFilesQuery::from_text("no-match"))
+                    .is_empty()
             );
         });
     }

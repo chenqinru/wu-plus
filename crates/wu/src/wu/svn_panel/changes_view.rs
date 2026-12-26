@@ -215,15 +215,27 @@ impl<'a> Directory<'a> {
         }
     }
 
+    fn matches(&self, query: &ChangedFilesQuery) -> bool {
+        self.change
+            .into_iter()
+            .chain(self.files.iter().copied())
+            .any(|(_, change)| query.matches(&change.path))
+            || self.children.values().any(|child| child.matches(query))
+    }
+
     fn rows(
         self,
         section: Section,
         parent: &str,
         depth: usize,
         collapsed_directories: &BTreeSet<(Section, String)>,
+        query: &ChangedFilesQuery,
         output: &mut Vec<Row>,
     ) {
         for (name, folder) in self.children {
+            if !query.is_empty() && !folder.matches(query) {
+                continue;
+            }
             if folder.children.is_empty()
                 && folder.files.is_empty()
                 && let Some((index, change)) = folder.change
@@ -240,7 +252,8 @@ impl<'a> Directory<'a> {
             } else {
                 format!("{parent}/{name}")
             };
-            let collapsed = collapsed_directories.contains(&(section, path.clone()));
+            let collapsed =
+                query.is_empty() && collapsed_directories.contains(&(section, path.clone()));
             let mut paths = Vec::new();
             folder.committable_paths(&mut paths);
             output.push(Row::Directory {
@@ -252,14 +265,26 @@ impl<'a> Directory<'a> {
                 collapsed,
             });
             if !collapsed {
-                folder.rows(section, &path, depth + 1, collapsed_directories, output);
+                folder.rows(
+                    section,
+                    &path,
+                    depth + 1,
+                    collapsed_directories,
+                    query,
+                    output,
+                );
             }
         }
-        output.extend(self.files.into_iter().map(|(index, change)| Row::Change {
-            index,
-            path: change.path.clone(),
-            depth,
-        }));
+        output.extend(
+            self.files
+                .into_iter()
+                .filter(|(_, change)| query.matches(&change.path))
+                .map(|(index, change)| Row::Change {
+                    index,
+                    path: change.path.clone(),
+                    depth,
+                }),
+        );
     }
 }
 
@@ -493,9 +518,10 @@ impl SvnPanel {
         cx.notify();
     }
 
-    pub(super) fn update_change_rows(&mut self, window: &Window) {
+    pub(super) fn update_change_rows(&mut self, window: &Window, cx: &App) {
         if self.change_list.dirty {
-            let rows = self.change_rows();
+            let query = self.changed_files_search.read(cx).query(cx);
+            let rows = self.change_rows(&query);
             self.change_list
                 .replace(rows, CHANGE_ROW_HEIGHT.to_pixels(window.rem_size()));
         }
@@ -507,7 +533,7 @@ impl SvnPanel {
         }
     }
 
-    fn change_rows(&self) -> Vec<Row> {
+    fn change_rows(&self, query: &ChangedFilesQuery) -> Vec<Row> {
         let Some(repo) = self.repo() else {
             return Vec::new();
         };
@@ -527,7 +553,10 @@ impl SvnPanel {
             let Some(mut entries) = grouped.remove(&section) else {
                 continue;
             };
-            let collapsed = self.collapsed_groups.contains(&section);
+            if !query.is_empty() && !entries.iter().any(|(_, entry)| query.matches(&entry.path)) {
+                continue;
+            }
+            let collapsed = query.is_empty() && self.collapsed_groups.contains(&section);
             if section != Section::All {
                 let paths = entries
                     .iter()
@@ -548,7 +577,14 @@ impl SvnPanel {
                 for (index, entry) in entries {
                     tree.insert(index, entry);
                 }
-                tree.rows(section, "", 0, &self.collapsed_directories, &mut rows);
+                tree.rows(
+                    section,
+                    "",
+                    0,
+                    &self.collapsed_directories,
+                    query,
+                    &mut rows,
+                );
             } else {
                 if options.sort == Sort::Name {
                     entries.sort_by(|(_, left), (_, right)| {
@@ -558,13 +594,55 @@ impl SvnPanel {
                             .then_with(|| left.path.cmp(&right.path))
                     });
                 }
-                rows.extend(entries.into_iter().map(|(index, change)| Row::Change {
-                    index,
-                    path: change.path.clone(),
-                    depth: 0,
-                }));
+                rows.extend(
+                    entries
+                        .into_iter()
+                        .filter(|(_, change)| query.matches(&change.path))
+                        .map(|(index, change)| Row::Change {
+                            index,
+                            path: change.path.clone(),
+                            depth: 0,
+                        }),
+                );
             }
         }
         rows
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_reveals_matching_changes_in_collapsed_directories() -> anyhow::Result<()> {
+        let change = |path| {
+            serde_json::from_value::<Change>(json!({
+                "path": path, "item": "modified", "props": "none", "tree_conflicted": false,
+                "file_external": false, "copied": false, "switched": false, "locked": false,
+            }))
+        };
+        let matching = change("src/main.rs")?;
+        let other = change("src/utils.rs")?;
+        let collapsed = BTreeSet::from([(Section::Tracked, "src".to_owned())]);
+        let mut tree = Directory::default();
+        tree.insert(0, &matching);
+        tree.insert(1, &other);
+
+        let mut rows = Vec::new();
+        tree.rows(
+            Section::Tracked,
+            "",
+            0,
+            &collapsed,
+            &ChangedFilesQuery::from_text("SRC/MAIN"),
+            &mut rows,
+        );
+        assert!(matches!(rows.as_slice(), [
+            Row::Directory { collapsed: false, paths, .. },
+            Row::Change { index: 0, .. }
+        ] if paths.len() == 2));
+        assert!(collapsed.contains(&(Section::Tracked, "src".to_owned())));
+        Ok(())
     }
 }
