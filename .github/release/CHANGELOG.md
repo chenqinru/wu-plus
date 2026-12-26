@@ -9,6 +9,7 @@ All notable user-facing changes to Wu are listed here, newest first.
 - 同步 Wu v1.8.1。文件差异视图只显示未暂存的改动，修复受信任工作区中 git-crypt 文件的编辑器行号栏差异标记。
 - 修复在 WSL 窗口连接由 Windows Docker 运行的容器，以及 Claude 模型选择器的默认模型名称显示。
 - SVN 面板可直接勾选未添加的新文件和在本地删除的文件，确认提交时自动登记所选文件。
+- 顶部项目标签和项目切换菜单显示彩色项目图标。
 
 ## 1.8.1 - 2026-12-22
 

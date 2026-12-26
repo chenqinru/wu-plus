@@ -6,6 +6,7 @@ pub mod sidebar_recent_projects;
 mod ssh_config;
 
 use std::{
+    hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -17,7 +18,9 @@ use fs::Fs;
 #[cfg(target_os = "windows")]
 mod wsl_picker;
 
-use remote::{RemoteConnectionOptions, same_remote_connection_identity};
+use remote::{
+    RemoteConnectionOptions, remote_connection_identity, same_remote_connection_identity,
+};
 pub use remote_connection::{RemoteConnectionModal, connect, connect_with_modal};
 pub use remote_connections::{navigate_to_positions, open_remote_project};
 
@@ -25,7 +28,7 @@ use disconnected_overlay::DisconnectedOverlay;
 use fuzzy_nucleo::{StringMatch, StringMatchCandidate, match_strings};
 use gpui::{
     Action, AnyElement, App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
-    Subscription, Task, TaskExt, WeakEntity, Window, actions, px,
+    FontWeight, Subscription, Task, TaskExt, WeakEntity, Window, actions, hsla, px,
 };
 use i18n::{n, t};
 
@@ -44,7 +47,7 @@ use ui::{
     ButtonLike, ContextMenu, Divider, HighlightedLabel, Indicator, KeyBinding, ListItem,
     ListItemSpacing, ListSubHeader, PopoverMenu, PopoverMenuHandle, TintColor, Tooltip, prelude::*,
 };
-use util::{ResultExt, paths::PathExt};
+use util::{ResultExt, path_list::PathList, paths::PathExt};
 use workspace::{
     AgentActivity, HistoryManager, ModalView, MultiWorkspace, OpenMode, OpenOptions, OpenVisible,
     RecentWorkspace, SerializedWorkspaceLocation, Workspace, WorkspaceDb, WorkspaceId,
@@ -1361,8 +1364,8 @@ impl PickerDelegate for RecentProjectsDelegate {
                     tooltip_lines.push(activity_label(activity).to_string());
                 }
                 let tooltip_path: SharedString = tooltip_lines.join("\n").into();
-                let icon = icon_for_project_group(key);
-                let show_icon = self.filtered_entries_include_remote_project();
+                let host = key.host();
+                let icon = project_icon(paths, host.as_ref(), px(18.), cx);
 
                 let mut path_start_offset = 0;
                 let (match_labels, path_highlights): (Vec<_>, Vec<_>) = paths
@@ -1384,7 +1387,7 @@ impl PickerDelegate for RecentProjectsDelegate {
                 };
 
                 let project_group_key = key.clone();
-                let is_local = key.host().is_none();
+                let is_local = host.is_none();
                 let has_multiple_groups = self.window_project_groups.len() >= 2;
                 let secondary_actions = h_flex()
                     .gap_0p5()
@@ -1459,9 +1462,7 @@ impl PickerDelegate for RecentProjectsDelegate {
                                 .w_full()
                                 .min_w_0()
                                 .gap_2p5()
-                                .when(show_icon, |this| {
-                                    this.child(Icon::new(icon).color(Color::Muted))
-                                })
+                                .child(icon)
                                 .child({
                                     let mut highlighted = highlighted_match;
                                     if !self.render_paths {
@@ -1629,11 +1630,11 @@ impl PickerDelegate for RecentProjectsDelegate {
                     )
                     .into_any_element();
 
-                let icon = icon_for_remote_connection(match location {
+                let host = match location {
                     SerializedWorkspaceLocation::Local => None,
                     SerializedWorkspaceLocation::Remote(options) => Some(options),
-                });
-                let show_icon = self.filtered_entries_include_remote_project();
+                };
+                let icon = project_icon(identity_paths, host, px(18.), cx);
 
                 Some(
                     ListItem::new(ix)
@@ -1647,9 +1648,7 @@ impl PickerDelegate for RecentProjectsDelegate {
                                 .min_w_0()
                                 .gap_2p5()
                                 .flex_grow_1()
-                                .when(show_icon, |this| {
-                                    this.child(Icon::new(icon).color(Color::Muted))
-                                })
+                                .child(icon)
                                 .child({
                                     let mut highlighted = highlighted_match;
                                     if !self.render_paths {
@@ -1998,9 +1997,70 @@ impl PickerDelegate for RecentProjectsDelegate {
     }
 }
 
-fn icon_for_project_group(key: &ProjectGroupKey) -> IconName {
-    let host = key.host();
-    icon_for_remote_connection(host.as_ref())
+pub fn project_icon(
+    paths: &PathList,
+    remote: Option<&RemoteConnectionOptions>,
+    size: Pixels,
+    cx: &App,
+) -> Div {
+    const HUES: [f32; 12] = [
+        206., 266., 157., 326., 35., 187., 226., 355., 116., 287., 54., 139.,
+    ];
+    let mut hasher = DefaultHasher::new();
+    paths.hash(&mut hasher);
+    remote.map(remote_connection_identity).hash(&mut hasher);
+    let hue = HUES[(hasher.finish() % HUES.len() as u64) as usize] / 360.;
+    let (background, foreground) = if cx.theme().appearance().is_light() {
+        (hsla(hue, 0.53, 0.84, 1.), hsla(hue, 0.65, 0.25, 1.))
+    } else {
+        (hsla(hue, 0.52, 0.30, 1.), hsla(hue, 0.66, 0.90, 1.))
+    };
+
+    let badge = h_flex()
+        .size(size)
+        .flex_none()
+        .justify_center()
+        .rounded_sm()
+        .bg(background)
+        .text_size(size * 0.51)
+        .line_height(size)
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(foreground);
+
+    if remote.is_none()
+        && let Some(initials) = project_initials(paths)
+    {
+        return badge.child(initials);
+    }
+    let icon = remote.map_or(IconName::Folder, |remote| {
+        icon_for_remote_connection(Some(remote))
+    });
+    badge.child(
+        Icon::new(icon)
+            .size(IconSize::XSmall)
+            .color(Color::Custom(foreground)),
+    )
+}
+
+fn project_initials(paths: &PathList) -> Option<String> {
+    let name = paths.paths().first()?.file_name()?.to_string_lossy();
+    let name = name.strip_suffix(".git").unwrap_or(&name);
+    let mut words = name
+        .split(|character: char| !character.is_alphanumeric())
+        .filter(|word| !word.is_empty());
+    let mut first_word = words.next()?.chars();
+    let first = first_word.next()?;
+    let mut initials: String = first.to_uppercase().take(1).collect();
+    if first.is_ascii_alphanumeric()
+        && let Some(second) = words
+            .next()
+            .and_then(|word| word.chars().next())
+            .or_else(|| first_word.next())
+            .filter(char::is_ascii_alphanumeric)
+    {
+        initials.push(second.to_ascii_uppercase());
+    }
+    Some(initials)
 }
 
 pub(crate) fn icon_for_remote_connection(options: Option<&RemoteConnectionOptions>) -> IconName {
@@ -2564,6 +2624,21 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn project_initials_support_compound_and_non_latin_names() {
+        for (name, expected) in [
+            ("tjhy", Some("TJ")),
+            ("wu-plus", Some("WP")),
+            ("excellence-star.git", Some("ES")),
+            ("项目", Some("项")),
+            ("---", None),
+        ] {
+            let paths = PathList::new(&[name]);
+            assert_eq!(project_initials(&paths).as_deref(), expected);
+        }
+        assert_eq!(project_initials(&PathList::default()), None);
+    }
+
     // Test picker for the empty query:
     //
     //   [0] Header("Current Folders")
@@ -2763,11 +2838,11 @@ mod tests {
         assert!(delegate.entry_is_remote_project(&delegate.filtered_entries[1]));
         assert!(delegate.filtered_entries_include_remote_project());
         assert_eq!(
-            icon_for_project_group(&delegate.window_project_groups[0]),
+            icon_for_remote_connection(delegate.window_project_groups[0].host().as_ref()),
             IconName::Screen
         );
         assert_eq!(
-            icon_for_project_group(&delegate.window_project_groups[1]),
+            icon_for_remote_connection(delegate.window_project_groups[1].host().as_ref()),
             IconName::Server
         );
     }

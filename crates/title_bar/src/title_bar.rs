@@ -164,6 +164,7 @@ fn render_project_tab(
     index: usize,
     key: ProjectGroupKey,
     activity: Option<AgentActivity>,
+    cx: &App,
 ) -> impl IntoElement {
     let mut tooltip_lines: Vec<String> = key
         .path_list()
@@ -181,6 +182,7 @@ fn render_project_tab(
         .child(
             h_flex()
                 .gap_1()
+                .child(project_tab_icon(&key, cx))
                 .child(
                     Label::new(project_group_name(&key))
                         .size(LabelSize::Small)
@@ -208,7 +210,7 @@ struct DraggedProjectTab {
 impl Render for DraggedProjectTab {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.theme().colors();
-        div()
+        h_flex()
             .font_ui(cx)
             .px_2()
             .py_0p5()
@@ -216,8 +218,14 @@ impl Render for DraggedProjectTab {
             .border_1()
             .border_color(colors.border)
             .bg(colors.elevated_surface_background)
+            .gap_1()
+            .child(project_tab_icon(&self.key, cx))
             .child(Label::new(project_group_name(&self.key)).size(LabelSize::Small))
     }
+}
+
+fn project_tab_icon(key: &ProjectGroupKey, cx: &App) -> Div {
+    recent_projects::project_icon(key.path_list(), key.host().as_ref(), px(16.), cx)
 }
 
 fn draggable_project_tab(
@@ -398,7 +406,7 @@ impl Render for TitleBar {
                                 .when(title_bar_settings.show_project_items, |title_bar| {
                                     title_bar
                                         .children(self.render_project_host(cx))
-                                        .child(self.render_project_tabs(project_name, window, cx))
+                                        .child(self.render_project_tabs(project_name, cx))
                                 })
                                 .when_some(
                                     repository.filter(|_| is_git_enabled),
@@ -789,7 +797,6 @@ impl TitleBar {
     fn render_project_tabs(
         &self,
         active_name: Option<SharedString>,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let multi_workspace = self.multi_workspace.as_ref().and_then(|mw| mw.upgrade());
@@ -802,7 +809,7 @@ impl TitleBar {
             multi_workspace.filter(|_| keys.len() > 1 && keys.contains(&active_key))
         else {
             return self
-                .render_project_name(active_name, window, cx)
+                .render_project_name(active_name, &active_key, cx)
                 .into_any_element();
         };
 
@@ -825,7 +832,7 @@ impl TitleBar {
                     .border_1()
                     .border_color(current_border)
                     .bg(current_background)
-                    .child(self.render_project_name(active_name.clone(), window, cx));
+                    .child(self.render_project_name(active_name.clone(), &key, cx));
                 tabs = tabs.child(draggable_project_tab(
                     index,
                     key,
@@ -839,7 +846,7 @@ impl TitleBar {
                 other_tabs_left -= 1;
                 let roots = multi_workspace.read(cx).project_group_roots(&key, cx);
                 let activity = workspace::project_agent_activity(&roots, cx);
-                let tab = render_project_tab(index, key.clone(), activity);
+                let tab = render_project_tab(index, key.clone(), activity, cx);
                 tabs = tabs.child(draggable_project_tab(
                     index,
                     key,
@@ -872,7 +879,7 @@ impl TitleBar {
     fn render_project_name(
         &self,
         name: Option<SharedString>,
-        _: &mut Window,
+        key: &ProjectGroupKey,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let workspace = self.workspace.clone();
@@ -912,6 +919,9 @@ impl TitleBar {
                 Button::new("project_name_trigger", display_name)
                     .label_size(LabelSize::Small)
                     .tab_index(0isize)
+                    .when(is_project_selected, |button| {
+                        button.start_slot(project_tab_icon(key, cx))
+                    })
                     .when(self.worktree_count(cx) > 1, |this| {
                         this.end_icon(
                             Icon::new(IconName::ChevronDown)

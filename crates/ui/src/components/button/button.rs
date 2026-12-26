@@ -84,6 +84,7 @@ pub struct Button {
     selected_label: Option<SharedString>,
     selected_label_color: Option<Color>,
     start_icon: Option<Icon>,
+    start_slot: Option<AnyElement>,
     end_icon: Option<Icon>,
     key_binding: Option<KeyBinding>,
     key_binding_position: KeybindingPosition,
@@ -108,6 +109,7 @@ impl Button {
             selected_label: None,
             selected_label_color: None,
             start_icon: None,
+            start_slot: None,
             end_icon: None,
             key_binding: None,
             key_binding_position: KeybindingPosition::default(),
@@ -196,6 +198,12 @@ impl Button {
         self
     }
 
+    /// Supplies custom content before the label in place of the start icon.
+    pub fn start_slot(mut self, content: impl IntoElement) -> Self {
+        self.start_slot = Some(content.into_any_element());
+        self
+    }
+
     /// Sets an icon to display at the end (right) of the button label.
     ///
     /// The icon's color will be overridden to `Color::Disabled` when the button is disabled.
@@ -234,10 +242,7 @@ impl Button {
         self
     }
 
-    /// Displays a rotating loading spinner in place of the `start_icon`.
-    ///
-    /// When `loading` is `true`, any `start_icon` is ignored. and a rotating
-    /// loading spinner is shown instead.
+    /// Displays a rotating loading spinner in place of the start icon or slot.
     pub fn loading(mut self, loading: bool) -> Self {
         self.loading = loading;
         self
@@ -474,13 +479,12 @@ impl RenderOnce for Button {
                         )
                     },
                     |this| {
-                        this.when_some(self.start_icon, |this, icon| {
-                            this.child(if is_disabled {
-                                icon.color(Color::Disabled)
-                            } else {
-                                icon
+                        this.children(self.start_slot.or_else(|| {
+                            self.start_icon.map(|icon| {
+                                icon.when(is_disabled, |icon| icon.color(Color::Disabled))
+                                    .into_any_element()
                             })
-                        })
+                        }))
                     },
                 )
                 .child(
