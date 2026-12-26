@@ -1697,7 +1697,8 @@ impl SelectedCommitRows {
 }
 
 pub fn commit_range_header(
-    count: usize,
+    commit_count: usize,
+    file_count: Option<usize>,
     view_toggle: IconButton,
     close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
@@ -1706,9 +1707,26 @@ pub fn commit_range_header(
         .flex_none()
         .justify_between()
         .p_2()
-        .child(Label::new(t!("{count} Commits", count = count)))
         .child(
-            h_flex().gap_1().child(view_toggle).child(
+            h_flex()
+                .min_w_0()
+                .flex_wrap()
+                .gap_x_2()
+                .child(Label::new(t!("{count} Commits", count = commit_count)))
+                .when_some(file_count, |header, count| {
+                    header.child(
+                        Label::new(if count == 1 {
+                            t!("1 Changed File")
+                        } else {
+                            t!("{count} Changed Files", count = count)
+                        })
+                        .size(LabelSize::Small)
+                        .color(Color::Muted),
+                    )
+                }),
+        )
+        .child(
+            h_flex().flex_none().gap_1().child(view_toggle).child(
                 IconButton::new("close-commit-range", IconName::Close)
                     .icon_size(IconSize::Small)
                     .tooltip(Tooltip::text(t!("Close")))
@@ -3321,6 +3339,9 @@ impl GitGraph {
             ))
             .child(commit_range_header(
                 count,
+                self._commit_diff_task
+                    .is_none()
+                    .then_some(self.commit_range_files.len()),
                 self.changed_files_view_toggle(cx),
                 cx.listener(|this, _, window, cx| {
                     this.cancel(&Cancel, window, cx);

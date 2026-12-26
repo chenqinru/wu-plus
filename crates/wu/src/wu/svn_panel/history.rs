@@ -2179,6 +2179,7 @@ impl LogView {
             .border_color(cx.theme().colors().border_variant)
             .child(git_ui::git_graph::commit_range_header(
                 count,
+                Some(self.commit_range_files.len()),
                 self.file_view_toggle(cx),
                 cx.listener(|this, _, _, cx| {
                     this.close_details(cx);
