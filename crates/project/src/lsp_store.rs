@@ -12457,9 +12457,10 @@ impl LspStore {
             };
             local.language_server_restart_tasks.clear();
             let language_servers_to_stop = local
-                .language_server_ids
-                .values()
-                .map(|state| state.id)
+                .language_servers
+                .keys()
+                .copied()
+                .chain(local.language_server_ids.values().map(|state| state.id))
                 .collect();
             local.lsp_tree.remove_nodes(&language_servers_to_stop);
             let tasks = language_servers_to_stop
@@ -12940,13 +12941,12 @@ impl LspStore {
         let Some(local) = self.as_local_mut() else {
             return;
         };
-        // If the language server for this key doesn't match the server id, don't store the
-        // server. Which will cause it to be dropped, killing the process
-        if local
-            .language_server_ids
-            .get(&key)
-            .map(|state| state.id != server_id)
-            .unwrap_or(false)
+        // A server can finish initializing after its project has asked it to stop.
+        if !local.language_servers.contains_key(&server_id)
+            || local
+                .language_server_ids
+                .get(&key)
+                .is_some_and(|state| state.id != server_id)
         {
             return;
         }

@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::*;
 use crate::item::test::TestItem;
@@ -711,6 +711,97 @@ async fn test_close_workspace_opens_unloaded_local_neighbor(cx: &mut TestAppCont
             "the unloaded local neighboring group should be opened"
         );
     });
+}
+
+#[gpui::test]
+async fn test_closing_project_stops_only_its_language_servers(cx: &mut TestAppContext) {
+    use futures::StreamExt as _;
+
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    for root in [path!("/project-a"), path!("/project-b")] {
+        fs.insert_tree(root, json!({ "main.rs": "fn main() {}" }))
+            .await;
+    }
+
+    let mut projects = Vec::new();
+    let mut running_servers = Vec::new();
+    for root in [path!("/project-a"), path!("/project-b")] {
+        let project = Project::test(fs.clone(), [root.as_ref()], cx).await;
+        let (languages, lsp_store) = project.read_with(cx, |project, _| {
+            (project.languages().clone(), project.lsp_store())
+        });
+        languages.add(language::rust_lang());
+        let mut fake_servers =
+            languages.register_fake_lsp("Rust", language::FakeLspAdapter::default());
+        let (buffer, registration) = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer_with_lsp(Path::new(root).join("main.rs"), cx)
+            })
+            .await
+            .expect("open Rust buffer");
+        let fake_server = fake_servers.next().await.expect("start language server");
+        cx.run_until_parked();
+        let server_id = fake_server.server.server_id();
+        let server = lsp_store
+            .read_with(cx, |store, _| store.language_server_for_id(server_id))
+            .expect("language server initialized");
+        running_servers.push((lsp_store, server, buffer, registration, fake_server));
+        projects.push(project);
+    }
+
+    let [closed_project, remaining_project] = projects.as_slice() else {
+        panic!("expected two projects");
+    };
+    let key_to_close = closed_project.read_with(cx, |project, cx| project.project_group_key(cx));
+    let (multi_workspace, cx) = setup_multi_workspace(&projects, cx);
+    let remaining_workspace = multi_workspace.read_with(cx, |multi_workspace, cx| {
+        multi_workspace
+            .workspaces()
+            .find(|workspace| workspace.read(cx).project() == remaining_project)
+            .expect("remaining project workspace")
+            .clone()
+    });
+    multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+        multi_workspace.activate(remaining_workspace, None, window, cx);
+    });
+    for (store, server, ..) in &running_servers {
+        assert!(store.read_with(cx, |store, _| {
+            store.language_server_for_id(server.server_id()).is_some()
+        }));
+    }
+
+    assert!(
+        multi_workspace
+            .update_in(cx, |multi_workspace, window, cx| {
+                multi_workspace.remove_project_group(&key_to_close, window, cx)
+            })
+            .await
+            .expect("close project")
+    );
+    cx.run_until_parked();
+
+    let [
+        (closed_store, closed_server, ..),
+        (remaining_store, remaining_server, ..),
+    ] = running_servers.as_slice()
+    else {
+        panic!("expected two language servers");
+    };
+    assert!(closed_store.read_with(cx, |store, _| {
+        store
+            .language_server_for_id(closed_server.server_id())
+            .is_none()
+    }));
+    assert!(
+        closed_server.shutdown().is_none(),
+        "shutdown already started"
+    );
+    assert!(remaining_store.read_with(cx, |store, _| {
+        store
+            .language_server_for_id(remaining_server.server_id())
+            .is_some()
+    }));
 }
 
 #[gpui::test]

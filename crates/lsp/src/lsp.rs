@@ -1243,8 +1243,22 @@ impl LanguageServer {
             response_handlers.lock().take();
             Self::notify_internal::<notification::Exit>(&notification_serializers, ()).ok();
             notification_serializers.close();
-            output_done.recv().await;
-            server.lock().take().map(|mut child| child.kill());
+            let mut exit_timeout = executor.timer(SERVER_SHUTDOWN_TIMEOUT).fuse();
+            let output_closed = select! {
+                _ = output_done.recv().fuse() => true,
+                _ = exit_timeout => false,
+            };
+            let child = server.lock().take();
+            if let Some(mut child) = child {
+                let exited = output_closed
+                    && select! {
+                        status = child.status().fuse() => status.log_err().is_some(),
+                        _ = exit_timeout => false,
+                    };
+                if !exited {
+                    child.kill().log_err();
+                }
+            }
             drop(tasks);
             log::debug!("language server shutdown finished");
             Some(())
@@ -2251,6 +2265,34 @@ mod tests {
         drop(server);
         cx.run_until_parked();
         fake.receive_notification::<notification::Exit>().await;
+    }
+
+    #[gpui::test]
+    async fn test_shutdown_finishes_when_output_does_not_close(cx: &mut TestAppContext) {
+        let (server, _fake) = FakeLanguageServer::new(
+            LanguageServerId(0),
+            LanguageServerBinary {
+                path: "path/to/language-server".into(),
+                arguments: vec![],
+                env: None,
+            },
+            "the-lsp".to_string(),
+            Default::default(),
+            &mut cx.to_async(),
+        );
+        let (unclosed_output, receiver) = barrier::channel();
+        *server.output_done_rx.lock() = Some(receiver);
+
+        let shutdown = cx
+            .executor()
+            .spawn(server.shutdown().expect("start shutdown"));
+        cx.run_until_parked();
+        assert!(!shutdown.is_ready());
+        cx.executor().advance_clock(SERVER_SHUTDOWN_TIMEOUT);
+        cx.run_until_parked();
+        assert!(shutdown.is_ready());
+        assert_eq!(shutdown.await, Some(()));
+        drop(unclosed_output);
     }
 
     #[gpui::test]

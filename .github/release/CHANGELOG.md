@@ -10,6 +10,7 @@ All notable user-facing changes to Wu are listed here, newest first.
 - 修复在 WSL 窗口连接由 Windows Docker 运行的容器，以及 Claude 模型选择器的默认模型名称显示。
 - SVN 面板可直接勾选未添加的新文件和在本地删除的文件，确认提交时自动登记所选文件。
 - 顶部项目标签和项目切换菜单显示彩色项目图标。
+- 关闭本地项目时停止它的语言服务，避免后台进程继续运行。
 
 ## 1.8.1 - 2026-12-22
 

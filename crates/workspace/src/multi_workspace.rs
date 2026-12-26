@@ -1009,6 +1009,13 @@ impl MultiWorkspace {
                 "the displayed workspace must be re-pointed before it is detached"
             );
             self.held.remove(index);
+            let project = workspace.read(cx).project().clone();
+            let lsp_store = project.read(cx).lsp_store();
+            if lsp_store.read(cx).as_local().is_some()
+                && !self.has_open_workspace_for_project(&project, cx)
+            {
+                lsp_store.update(cx, |lsp_store, cx| lsp_store.stop_all_language_servers(cx));
+            }
         }
         cx.emit(MultiWorkspaceEvent::WorkspaceRemoved(workspace.entity_id()));
         workspace.update(cx, |workspace, _cx| {
@@ -1027,6 +1034,18 @@ impl MultiWorkspace {
                         .log_err();
                 }));
         }
+    }
+
+    fn has_open_workspace_for_project(&self, project: &Entity<Project>, cx: &App) -> bool {
+        let uses_project = |workspace: &Entity<Workspace>| workspace.read(cx).project() == project;
+        self.workspaces().any(uses_project)
+            || cx
+                .windows()
+                .into_iter()
+                .filter(|window| window.window_id() != self.window_id)
+                .filter_map(|window| window.downcast::<Self>())
+                .filter_map(|window| window.read(cx).ok())
+                .any(|window| window.workspaces().any(uses_project))
     }
 
     pub fn serialize(&mut self, cx: &mut Context<Self>) {
