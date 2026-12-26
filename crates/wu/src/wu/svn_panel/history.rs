@@ -1,8 +1,8 @@
 use super::*;
 use futures::future::WeakShared;
 use git_ui::git_graph::{
-    ChangedFilesQuery, CommitLogSelection, CommitLogSelectionMode, SelectedCommitRows,
-    changed_files_search_bar, new_changed_files_search,
+    ChangedFilesQuery, ChangedFilesSearch, CommitLogSelection, CommitLogSelectionMode,
+    SelectedCommitRows,
 };
 use gpui::{
     ClickEvent, DefiniteLength, ListAlignment, ListOffset, ListState, ScrollStrategy, SharedString,
@@ -360,9 +360,8 @@ mod tests {
                     depth: 0
                 }]
             );
-            log.changed_files_search
-                .update(cx, |editor, cx| editor.set_text("PROJECT/FILE", window, cx));
-            let query = ChangedFilesQuery::read(&log.changed_files_search, cx);
+            assert!(ChangedFilesSearch::popup(&log.changed_files_search, cx).is_none());
+            let query = ChangedFilesQuery::from_text("PROJECT/FILE");
             assert!(matches!(
                 tree(log, &query).as_slice(),
                 [
@@ -370,9 +369,7 @@ mod tests {
                     LogTreeRow::File { index: 0, .. }
                 ]
             ));
-            log.changed_files_search
-                .update(cx, |editor, cx| editor.set_text("missing", window, cx));
-            let query = ChangedFilesQuery::read(&log.changed_files_search, cx);
+            let query = ChangedFilesQuery::from_text("missing");
             assert!(tree(log, &query).is_empty());
             log.toggle_file_view(cx);
             assert!(!log.tree_view);
@@ -1659,7 +1656,7 @@ struct LogView {
     columns: Entity<RedistributableColumnsState>,
     details_scroll: ScrollHandle,
     range_scroll: UniformListScrollHandle,
-    changed_files_search: Entity<Editor>,
+    changed_files_search: Entity<ChangedFilesSearch>,
     tree_view: bool,
     collapsed_paths: BTreeSet<String>,
     stats: VecDeque<(u64, Option<DiffStat>)>,
@@ -1729,7 +1726,7 @@ impl LogView {
             columns,
             details_scroll: ScrollHandle::new(),
             range_scroll: UniformListScrollHandle::new(),
-            changed_files_search: new_changed_files_search(window, cx, |this| {
+            changed_files_search: ChangedFilesSearch::new(window, cx, |this| {
                 this.details_scroll.set_offset(gpui::point(px(0.), px(0.)));
                 this.range_scroll.scroll_to_item(0, ScrollStrategy::Top);
             }),
@@ -2132,16 +2129,7 @@ impl LogView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self
-            .changed_files_search
-            .focus_handle(cx)
-            .is_focused(window)
-        {
-            if event.keystroke.key == "escape" && !self.changed_files_search.read(cx).is_empty(cx) {
-                self.changed_files_search
-                    .update(cx, |editor, cx| editor.set_text("", window, cx));
-                cx.stop_propagation();
-            }
+        if self.changed_files_search.read(cx).is_editing(window, cx) {
             return;
         }
         let search_focused = self.search.focus_handle(cx).is_focused(window);
@@ -2202,7 +2190,7 @@ impl LogView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let query = ChangedFilesQuery::read(&self.changed_files_search, cx);
+        let query = self.changed_files_search.read(cx).query(cx);
         let paths = self.commit_range_files.iter().map(|file| &file.path);
         let matching_files = paths
             .clone()
@@ -2213,7 +2201,7 @@ impl LogView {
         let count_rows = tree.as_ref().map_or(matching_files.len(), Vec::len);
         let no_matches =
             !query.is_empty() && matching_files.is_empty() && !self.commit_range_files.is_empty();
-        v_flex()
+        ChangedFilesSearch::scope(v_flex(), &self.changed_files_search, cx)
             .min_w_0()
             .size_full()
             .border_l_1()
@@ -2221,13 +2209,14 @@ impl LogView {
             .child(git_ui::git_graph::commit_range_header(
                 count,
                 Some(self.commit_range_files.len()),
+                ChangedFilesSearch::button(&self.changed_files_search),
                 self.file_view_toggle(cx),
                 cx.listener(|this, _, _, cx| {
                     this.close_details(cx);
                 }),
             ))
             .child(ui::Divider::horizontal())
-            .child(changed_files_search_bar(&self.changed_files_search, cx))
+            .children(ChangedFilesSearch::popup(&self.changed_files_search, cx))
             .when(no_matches, |panel| panel.child(query.no_matches()))
             .when(self.commit_range_files.is_empty(), |panel| {
                 panel.child(
@@ -2349,9 +2338,9 @@ impl LogView {
         let border = colors.border_variant;
         let author_background = colors.element_background;
         let files = entry.paths.iter().filter(|path| path.kind != "dir").count();
-        let query = ChangedFilesQuery::read(&self.changed_files_search, cx);
+        let query = self.changed_files_search.read(cx).query(cx);
         let changed_paths = self.changed_paths(entry, &query, cx);
-        v_flex()
+        ChangedFilesSearch::scope(v_flex(), &self.changed_files_search, cx)
             .min_w_0()
             .size_full()
             .border_l_1()
@@ -2448,6 +2437,7 @@ impl LogView {
                                 .color(Color::Muted),
                             )
                             .child(ui::Divider::vertical())
+                            .child(ChangedFilesSearch::button(&self.changed_files_search))
                             .child(self.file_view_toggle(cx)),
                     )
                     .when_some(self.cached_stats(revision).flatten(), |row, stats| {
@@ -2481,7 +2471,7 @@ impl LogView {
                         )
                     }),
             )
-            .child(changed_files_search_bar(&self.changed_files_search, cx))
+            .children(ChangedFilesSearch::popup(&self.changed_files_search, cx))
             .when(!query.is_empty() && changed_paths.is_empty(), |panel| {
                 panel.child(query.no_matches())
             })

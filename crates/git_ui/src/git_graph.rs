@@ -215,74 +215,183 @@ struct ChangedFileEntry {
     repo_path: RepoPath,
 }
 
-pub fn new_changed_files_search<T: 'static>(
-    window: &mut Window,
-    cx: &mut Context<T>,
-    reset_scroll: impl Fn(&mut T) + 'static,
-) -> Entity<Editor> {
-    let search = cx.new(|cx| {
-        let mut editor = Editor::single_line(window, cx);
-        editor.set_placeholder_text(&t!("Search changed files…"), window, cx);
-        editor
-    });
-    cx.subscribe(&search, move |this, _, event, cx| {
-        if matches!(event, EditorEvent::BufferEdited) {
-            reset_scroll(this);
-            cx.notify();
-        }
-    })
-    .detach();
-    search
+pub struct ChangedFilesSearch {
+    editor: Entity<Editor>,
+    focus: FocusHandle,
+    active: bool,
 }
 
-pub fn changed_files_search_bar(search: &Entity<Editor>, cx: &App) -> impl IntoElement {
-    let colors = cx.theme().colors();
-    let clear = {
-        let search = search.clone();
-        move |window: &mut Window, cx: &mut App| {
-            search.update(cx, |editor, cx| {
-                editor.set_text("", window, cx);
-                editor.focus_handle(cx).focus(window, cx);
+impl ChangedFilesSearch {
+    pub fn new<T: 'static>(
+        window: &mut Window,
+        cx: &mut Context<T>,
+        reset_scroll: impl Fn(&mut T) + 'static,
+    ) -> Entity<Self> {
+        let search = cx.new(|cx| {
+            let editor = cx.new(|cx| {
+                let mut editor = Editor::single_line(window, cx);
+                editor.set_placeholder_text(&t!("Search changed files…"), window, cx);
+                editor
             });
-        }
-    };
-    h_flex()
-        .flex_none()
-        .mx_2()
-        .my_1()
-        .min_w_0()
-        .h_7()
-        .gap_1()
-        .px_1p5()
-        .border_1()
-        .border_color(colors.border_variant)
-        .rounded_md()
-        .bg(colors.toolbar_background)
-        .track_focus(&search.focus_handle(cx))
-        .child(
-            Icon::new(IconName::MagnifyingGlass)
-                .size(IconSize::Small)
-                .color(Color::Muted),
-        )
-        .child(div().flex_1().min_w_0().child(search.clone()))
-        .when(!search.read(cx).is_empty(cx), |bar| {
-            let clear_by_key = clear.clone();
-            bar.on_action(move |_: &Cancel, window, cx| clear_by_key(window, cx))
-                .child(
-                    IconButton::new("clear-changed-files-search", IconName::Close)
-                        .icon_size(IconSize::Small)
-                        .tooltip(Tooltip::text(t!("Clear Search")))
-                        .on_click(move |_, window, cx| clear(window, cx)),
-                )
+            let focus = cx.focus_handle();
+            cx.on_focus_out(&focus, window, |search: &mut Self, _, window, cx| {
+                search.dismiss(window, cx);
+            })
+            .detach();
+            Self {
+                editor,
+                focus,
+                active: false,
+            }
+        });
+        let editor = search.read(cx).editor.clone();
+        cx.subscribe(&editor, move |this, _, event, cx| {
+            if matches!(event, EditorEvent::BufferEdited) {
+                reset_scroll(this);
+                cx.notify();
+            }
         })
+        .detach();
+        cx.observe(&search, |_, _, cx| cx.notify()).detach();
+        search
+    }
+
+    pub fn query(&self, cx: &App) -> ChangedFilesQuery {
+        if self.active {
+            ChangedFilesQuery::from_text(&self.editor.read(cx).text(cx))
+        } else {
+            ChangedFilesQuery::default()
+        }
+    }
+
+    pub fn is_editing(&self, window: &Window, cx: &App) -> bool {
+        self.editor.focus_handle(cx).is_focused(window)
+    }
+
+    fn open(&mut self, initial: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+        self.active = true;
+        self.editor.update(cx, |editor, cx| {
+            if let Some(initial) = initial {
+                let mut input = editor.text(cx);
+                input.push_str(initial);
+                editor.set_text(input, window, cx);
+                editor.move_to_end_of_line(
+                    &editor::actions::MoveToEndOfLine::default(),
+                    window,
+                    cx,
+                );
+            }
+            editor.focus_handle(cx).focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active {
+            self.active = false;
+            self.editor
+                .update(cx, |editor, cx| editor.set_text("", window, cx));
+            cx.notify();
+        }
+    }
+
+    pub fn scope(container: gpui::Div, search: &Entity<Self>, cx: &App) -> gpui::Div {
+        let focus = search.read(cx).focus.clone();
+        let key_search = search.clone();
+        let cancel_search = search.clone();
+        container
+            .track_focus(&focus)
+            .on_key_down(move |event, window, cx| {
+                let key = &event.keystroke;
+                let shortcut = key.key == "f"
+                    && key.modifiers.secondary()
+                    && key.modifiers.number_of_modifiers() == 1;
+                let character = key.key_char.as_deref().filter(|text| {
+                    !key.modifiers.control
+                        && !key.modifiers.platform
+                        && text
+                            .chars()
+                            .any(|character| !character.is_control() && !character.is_whitespace())
+                });
+                if shortcut || character.is_some() && !key_search.read(cx).is_editing(window, cx) {
+                    key_search.update(cx, |search, cx| {
+                        search.open(if shortcut { None } else { character }, window, cx);
+                    });
+                    cx.stop_propagation();
+                    window.prevent_default();
+                }
+            })
+            .on_action(move |_: &Cancel, window, cx| {
+                if cancel_search.read(cx).active {
+                    cancel_search.update(cx, |search, cx| {
+                        search.dismiss(window, cx);
+                        search.focus.focus(window, cx);
+                    });
+                } else {
+                    cx.propagate();
+                }
+            })
+    }
+
+    pub fn button(search: &Entity<Self>) -> IconButton {
+        let search = search.clone();
+        IconButton::new("search-changed-files", IconName::MagnifyingGlass)
+            .icon_size(IconSize::Small)
+            .tooltip(Tooltip::text(t!("Search changed files…")))
+            .on_click(move |_, window, cx| {
+                search.update(cx, |search, cx| search.open(None, window, cx));
+            })
+    }
+
+    pub fn popup(search: &Entity<Self>, cx: &App) -> Option<AnyElement> {
+        let editor = search
+            .read(cx)
+            .active
+            .then(|| search.read(cx).editor.clone())?;
+        let colors = cx.theme().colors();
+        let search = search.clone();
+        Some(
+            h_flex()
+                .flex_none()
+                .mx_2()
+                .my_1()
+                .min_w_0()
+                .h_7()
+                .gap_1()
+                .px_1p5()
+                .border_1()
+                .border_color(colors.border_variant)
+                .rounded_md()
+                .bg(colors.toolbar_background)
+                .track_focus(&editor.focus_handle(cx))
+                .child(
+                    Icon::new(IconName::MagnifyingGlass)
+                        .size(IconSize::Small)
+                        .color(Color::Muted),
+                )
+                .child(div().flex_1().min_w_0().child(editor))
+                .child(
+                    IconButton::new("close-changed-files-search", IconName::Close)
+                        .icon_size(IconSize::Small)
+                        .tooltip(Tooltip::text(t!("Close")))
+                        .on_click(move |_, window, cx| {
+                            search.update(cx, |search, cx| {
+                                search.dismiss(window, cx);
+                                search.focus.focus(window, cx);
+                            });
+                        }),
+                )
+                .into_any_element(),
+        )
+    }
 }
 
 #[derive(Clone, Default)]
 pub struct ChangedFilesQuery(String);
 
 impl ChangedFilesQuery {
-    pub fn read(search: &Entity<Editor>, cx: &App) -> Self {
-        Self(search.read(cx).text(cx).trim().to_ascii_lowercase())
+    pub fn from_text(text: &str) -> Self {
+        Self(text.trim().to_ascii_lowercase())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1826,6 +1935,7 @@ impl SelectedCommitRows {
 pub fn commit_range_header(
     commit_count: usize,
     file_count: Option<usize>,
+    search: IconButton,
     view_toggle: IconButton,
     close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
@@ -1853,12 +1963,17 @@ pub fn commit_range_header(
                 }),
         )
         .child(
-            h_flex().flex_none().gap_1().child(view_toggle).child(
-                IconButton::new("close-commit-range", IconName::Close)
-                    .icon_size(IconSize::Small)
-                    .tooltip(Tooltip::text(t!("Close")))
-                    .on_click(close),
-            ),
+            h_flex()
+                .flex_none()
+                .gap_1()
+                .child(search)
+                .child(view_toggle)
+                .child(
+                    IconButton::new("close-commit-range", IconName::Close)
+                        .icon_size(IconSize::Small)
+                        .tooltip(Tooltip::text(t!("Close")))
+                        .on_click(close),
+                ),
         )
 }
 
@@ -1890,7 +2005,7 @@ pub struct GitGraph {
     commit_details_split_state: Entity<SplitState>,
     repo_id: RepositoryId,
     changed_files_scroll_handle: UniformListScrollHandle,
-    changed_files_search: Entity<Editor>,
+    changed_files_search: Entity<ChangedFilesSearch>,
     changed_files_view_mode: ChangedFilesViewMode,
     changed_files_expanded_dirs: HashMap<RepoPath, bool>,
     pending_select_sha: Option<Oid>,
@@ -2150,7 +2265,7 @@ impl GitGraph {
             commit_details_split_state: cx.new(|_cx| SplitState::new()),
             repo_id,
             changed_files_scroll_handle: UniformListScrollHandle::new(),
-            changed_files_search: new_changed_files_search(window, cx, |this| {
+            changed_files_search: ChangedFilesSearch::new(window, cx, |this| {
                 this.changed_files_scroll_handle
                     .scroll_to_item(0, ScrollStrategy::Top);
             }),
@@ -3457,7 +3572,7 @@ impl GitGraph {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let query = ChangedFilesQuery::read(&self.changed_files_search, cx);
+        let query = self.changed_files_search.read(cx).query(cx);
         let matching_files = self
             .commit_range_files
             .iter()
@@ -3483,7 +3598,7 @@ impl GitGraph {
             !query.is_empty() && matching_files.is_empty() && !self.commit_range_files.is_empty();
         let indent_tree = tree.clone();
 
-        v_flex()
+        ChangedFilesSearch::scope(v_flex(), &self.changed_files_search, cx)
             .min_w(px(300.))
             .h_full()
             .bg(cx.theme().colors().editor_background)
@@ -3495,13 +3610,14 @@ impl GitGraph {
                 self._commit_diff_task
                     .is_none()
                     .then_some(self.commit_range_files.len()),
+                ChangedFilesSearch::button(&self.changed_files_search),
                 self.changed_files_view_toggle(cx),
                 cx.listener(|this, _, window, cx| {
                     this.cancel(&Cancel, window, cx);
                 }),
             ))
             .child(Divider::horizontal())
-            .child(changed_files_search_bar(&self.changed_files_search, cx))
+            .children(ChangedFilesSearch::popup(&self.changed_files_search, cx))
             .when(no_matches, |panel| panel.child(query.no_matches()))
             .when(self._commit_diff_task.is_some(), |panel| {
                 panel.child(Label::new(t!("Loading…")).color(Color::Muted).mx_2())
@@ -3759,7 +3875,7 @@ impl GitGraph {
         let (total_lines_added, total_lines_removed) =
             self.selected_commit_diff_stats.unwrap_or((0, 0));
 
-        let query = ChangedFilesQuery::read(&self.changed_files_search, cx);
+        let query = self.changed_files_search.read(cx).query(cx);
         let changed_file_entries: Vec<ChangedFileEntry> = self
             .selected_commit_diff
             .as_ref()
@@ -3977,7 +4093,7 @@ impl GitGraph {
             .child(self.render_commit_message(window, cx))
             .child(Divider::horizontal())
             .child(
-                v_flex()
+                ChangedFilesSearch::scope(v_flex(), &self.changed_files_search, cx)
                     .min_w_0()
                     .flex_1()
                     .overflow_hidden()
@@ -4002,6 +4118,7 @@ impl GitGraph {
                                         .color(Color::Muted),
                                     )
                                     .child(Divider::vertical())
+                                    .child(ChangedFilesSearch::button(&self.changed_files_search))
                                     .child(view_toggle),
                             )
                             .child(DiffStat::new(
@@ -4010,7 +4127,7 @@ impl GitGraph {
                                 total_lines_removed,
                             )),
                     )
-                    .child(changed_files_search_bar(&self.changed_files_search, cx))
+                    .children(ChangedFilesSearch::popup(&self.changed_files_search, cx))
                     .when(
                         changed_files_count > 0 && changed_file_entries.is_empty(),
                         |panel| panel.child(query.no_matches()),
@@ -4856,10 +4973,7 @@ impl Render for GitGraph {
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 if !event.keystroke.modifiers.shift
                     || this.search_state.editor.focus_handle(cx).is_focused(window)
-                    || this
-                        .changed_files_search
-                        .focus_handle(cx)
-                        .is_focused(window)
+                    || this.changed_files_search.read(cx).is_editing(window, cx)
                 {
                     return;
                 }
@@ -8304,6 +8418,17 @@ mod tests {
             );
         });
         git_graph.update_in(cx, |graph, window, cx| {
+            assert!(ChangedFilesSearch::popup(&graph.changed_files_search, cx).is_none());
+            graph
+                .changed_files_search
+                .read(cx)
+                .focus
+                .clone()
+                .focus(window, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("s r");
+        git_graph.update_in(cx, |graph, window, cx| {
             let tree = |graph: &GitGraph, query: &ChangedFilesQuery| {
                 let entries = graph
                     .commit_range_files
@@ -8326,10 +8451,12 @@ mod tests {
                 tree(graph, &empty_query).as_slice(),
                 [ChangedFileTreeEntry::Directory(directory)] if !directory.expanded
             ));
-            graph
-                .changed_files_search
-                .update(cx, |editor, cx| editor.set_text("SRC/FiLe", window, cx));
-            let query = ChangedFilesQuery::read(&graph.changed_files_search, cx);
+            let search = graph.changed_files_search.read(cx);
+            assert!(search.active);
+            assert_eq!(search.editor.read(cx).text(cx), "sr");
+            let editor = search.editor.clone();
+            editor.update(cx, |editor, cx| editor.set_text("SRC/FiLe", window, cx));
+            let query = graph.changed_files_search.read(cx).query(cx);
             assert!(matches!(
                 tree(graph, &query).as_slice(),
                 [ChangedFileTreeEntry::Directory(directory), ChangedFileTreeEntry::File(file)]
@@ -8346,6 +8473,12 @@ mod tests {
             assert!(!graph.changed_files_view_mode.is_tree());
             assert!(graph.selected_rows().iter().eq([0, 2]));
             assert_eq!(graph.commit_range_files.len(), 1);
+        });
+        cx.dispatch_action(Cancel);
+        git_graph.read_with(&*cx, |graph, cx| {
+            assert!(ChangedFilesSearch::popup(&graph.changed_files_search, cx).is_none());
+            assert!(graph.changed_files_search.read(cx).query(cx).is_empty());
+            assert!(graph.selected_rows().iter().eq([0, 2]));
         });
         git_graph.update_in(cx, |graph, window, cx| {
             graph.handle_entry_click(2, &click, ScrollStrategy::Nearest, None, window, cx);
