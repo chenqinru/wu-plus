@@ -7,7 +7,7 @@ use crate::commit_context_menu::{
 use crate::commit_modal::CommitModal;
 use crate::commit_tooltip::{CommitAvatar, CommitTooltip};
 use crate::commit_view::{CommitView, open_file_at_commit};
-use crate::git_graph::{ChangedFilesQuery, ChangedFilesSearch};
+use crate::git_graph::{self, ChangedFilesQuery, ChangedFilesSearch};
 use crate::git_panel_settings::GitPanelScrollbarAccessor;
 use crate::history_graph::{GraphPalette, HistoryGraph};
 use crate::project_diff::{DeployBranchDiff, Diff, ProjectDiff};
@@ -32,7 +32,7 @@ use git::commit::ParsedCommitMessage;
 use git::repository::{
     Branch, CommitDetails, CommitOptions, CommitSummary, DiffType, FetchOptions, GitCommitTemplate,
     InitialGraphCommitData, LogOrder, LogSource, PushOptions, Remote, RemoteCommandOutput,
-    ResetMode, Upstream, UpstreamTracking, UpstreamTrackingStatus,
+    ResetMode, SearchCommitArgs, Upstream, UpstreamTracking, UpstreamTrackingStatus,
 };
 use git::stash::GitStash;
 use git::status::{
@@ -1536,6 +1536,10 @@ pub struct GitPanel {
     stash_entries: GitStash,
     active_tab: GitPanelTab,
     commit_history_list: ListState,
+    history_search: Entity<ChangedFilesSearch>,
+    history_query: ChangedFilesQuery,
+    history_search_matches: HashSet<Oid>,
+    history_search_task: Option<Task<()>>,
     history_rows: Rc<[HistoryRow]>,
     history_graph: Rc<HistoryGraph>,
     expanded_history_commits: HashMap<Oid, HistoryCommitFiles>,
@@ -1850,6 +1854,15 @@ impl GitPanel {
                 stash_entries: Default::default(),
                 active_tab: GitPanelTab::Changes,
                 commit_history_list: ListState::new(0, ListAlignment::Top, px(1000.)),
+                history_search: ChangedFilesSearch::new_with_placeholder(
+                    window,
+                    cx,
+                    t!("Search commits…"),
+                    Self::update_history_search,
+                ),
+                history_query: ChangedFilesQuery::default(),
+                history_search_matches: HashSet::default(),
+                history_search_task: None,
                 history_rows: Rc::from([]),
                 history_graph: Rc::new(HistoryGraph::empty()),
                 expanded_history_commits: HashMap::default(),
@@ -2359,6 +2372,7 @@ impl GitPanel {
         if self.commit_editor.read(cx).is_focused(window) {
             dispatch_context.add("CommitEditor");
         } else if !self.changed_files_search.read(cx).is_editing(window, cx)
+            && !self.history_search.read(cx).is_editing(window, cx)
             && (self.focus_handle.contains_focused(window, cx) || self.context_menu.is_some())
         {
             // Preserve the panel's list context while a context menu is open.
@@ -5571,6 +5585,7 @@ impl GitPanel {
                 self.set_generate_commit_message_task(None, cx);
             }
             if self.active_tab == GitPanelTab::History {
+                self.dismiss_history_search(window, cx);
                 self.history_selection = None;
                 self.history_context_menu_commit = None;
                 self.context_menu = None;
@@ -7642,8 +7657,22 @@ impl GitPanel {
                 .px_2()
                 .flex_none()
                 .justify_end()
+                .gap_1()
                 .border_b_1()
                 .border_color(cx.theme().colors().border_variant)
+                .child(ChangedFilesSearch::search_button(
+                    &self.history_search,
+                    "history-search",
+                    t!("Search commits…"),
+                ))
+                .child(
+                    IconButton::new("open-full-git-history", IconName::GitGraph)
+                        .icon_size(IconSize::Small)
+                        .tooltip(Tooltip::text(t!("Open Git Graph")))
+                        .on_click(|_, window, cx| {
+                            window.dispatch_action(git_graph::Open.boxed_clone(), cx)
+                        }),
+                )
                 .child(
                     PopoverMenu::new("history-view-options-menu")
                         .trigger_with_tooltip(
@@ -7685,30 +7714,45 @@ impl GitPanel {
             .size_full()
             .overflow_hidden()
             .children(self.render_repositories_section(cx))
-            .children(self.render_history_header(cx))
-            .map(|this| {
-                let has_repo = self.active_repository.is_some();
-                match &self.commit_history {
-                    _ if !has_repo => {
-                        this.child(Self::render_history_placeholder(t!("No repository found")))
-                    }
-                    CommitHistory::Error(_) => this.child(Self::render_history_placeholder(t!(
-                        "Failed to load commit history"
-                    ))),
-                    CommitHistory::Loading => this.child(Self::render_history_placeholder(t!(
-                        "Loading Commit History…"
-                    ))),
-                    CommitHistory::Loaded(entries) if entries.is_empty() => {
-                        this.child(Self::render_history_placeholder(t!("No commits yet")))
-                    }
-                    CommitHistory::Loaded(_) => match self.render_commit_history(window, cx) {
-                        Some(history) => this.child(history),
-                        None => this.child(Self::render_history_placeholder(t!(
-                            "Failed to load commits"
-                        ))),
-                    },
-                }
-            })
+            .child(
+                ChangedFilesSearch::scope(v_flex(), &self.history_search, cx)
+                    .min_h_0()
+                    .flex_1()
+                    .overflow_hidden()
+                    .children(self.render_history_header(cx))
+                    .children(ChangedFilesSearch::popup(&self.history_search, cx))
+                    .map(|this| {
+                        let has_repo = self.active_repository.is_some();
+                        match &self.commit_history {
+                            _ if !has_repo => this
+                                .child(Self::render_history_placeholder(t!("No repository found"))),
+                            CommitHistory::Error(_) => {
+                                this.child(Self::render_history_placeholder(t!(
+                                    "Failed to load commit history"
+                                )))
+                            }
+                            CommitHistory::Loading => this.child(Self::render_history_placeholder(
+                                t!("Loading Commit History…"),
+                            )),
+                            CommitHistory::Loaded(entries) if entries.is_empty() => {
+                                this.child(Self::render_history_placeholder(t!("No commits yet")))
+                            }
+                            CommitHistory::Loaded(_) if self.history_search_task.is_some() => {
+                                this.child(Self::render_history_placeholder(t!("Searching…")))
+                            }
+                            CommitHistory::Loaded(_) if self.history_rows.is_empty() => this
+                                .child(Self::render_history_placeholder(t!("No matching commits"))),
+                            CommitHistory::Loaded(_) => {
+                                match self.render_commit_history(window, cx) {
+                                    Some(history) => this.child(history),
+                                    None => this.child(Self::render_history_placeholder(t!(
+                                        "Failed to load commits"
+                                    ))),
+                                }
+                            }
+                        }
+                    }),
+            )
     }
 
     fn render_history_placeholder(message: SharedString) -> impl IntoElement {
@@ -8016,12 +8060,83 @@ impl GitPanel {
             .map(|index| (index, false))
     }
 
+    fn dismiss_history_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.history_search
+            .update(cx, |search, cx| search.dismiss(window, cx));
+        self.update_history_search(cx);
+    }
+
+    fn update_history_search(&mut self, cx: &mut Context<Self>) {
+        let query = self.history_search.read(cx).query(cx);
+        if query == self.history_query {
+            return;
+        }
+        self.history_query = query.clone();
+        self.history_search_task = None;
+        self.history_search_matches.clear();
+        self.history_selection = None;
+        let anchor = self.history_anchor();
+        self.rebuild_history_rows(anchor, cx);
+        if query.is_empty() {
+            return;
+        }
+        let Some(repository) = self.active_repository.clone() else {
+            return;
+        };
+        let Some(source) = Self::commit_history_log_source(&repository, cx) else {
+            return;
+        };
+        self.history_search_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(UPDATE_DEBOUNCE).await;
+            let (send, receive) = async_channel::bounded(64);
+            repository.update(cx, |repository, cx| {
+                repository.search_commits(
+                    source,
+                    SearchCommitArgs {
+                        query: query.as_str().to_owned().into(),
+                        case_sensitive: false,
+                    },
+                    send,
+                    cx,
+                );
+            });
+            let mut matches = HashSet::default();
+            while let Ok(sha) = receive.recv().await {
+                matches.insert(sha);
+            }
+            this.update(cx, |this, cx| {
+                if this.history_query != query
+                    || this.active_repository.as_ref() != Some(&repository)
+                {
+                    return;
+                }
+                this.history_search_matches = matches;
+                this.history_search_task = None;
+                let anchor = this.history_anchor();
+                this.rebuild_history_rows(anchor, cx);
+            })
+            .log_err();
+        }));
+    }
+
+    fn history_uses_graph(&self, cx: &App) -> bool {
+        self.history_query.is_empty()
+            && GitPanelSettings::get_global(cx).history_style == GitPanelHistoryStyle::Graph
+    }
+
     fn rebuild_history_rows(&mut self, anchor: HistoryAnchor, cx: &mut Context<Self>) {
-        let graph_style =
-            GitPanelSettings::get_global(cx).history_style == GitPanelHistoryStyle::Graph;
+        let graph_style = self.history_uses_graph(cx);
+        let query = self.history_query.as_str();
+        let hash_prefix = query.bytes().all(|byte| byte.is_ascii_hexdigit());
         let entries = self.commit_history_entries();
         let mut rows = Vec::with_capacity(entries.len());
         for (commit, entry) in entries.iter().enumerate() {
+            if !query.is_empty()
+                && !self.history_search_matches.contains(&entry.sha)
+                && !(hash_prefix && entry.sha.to_string().starts_with(query))
+            {
+                continue;
+            }
             rows.push(HistoryRow::Commit(commit));
             match self.expanded_history_commits.get(&entry.sha) {
                 None | Some(HistoryCommitFiles::Loading { visible: false, .. }) => {}
@@ -8271,6 +8386,7 @@ impl GitPanel {
                 self.load_commit_history(cx);
             }
             GitPanelTab::Changes => {
+                self.dismiss_history_search(window, cx);
                 self.set_commit_history(CommitHistory::Loading, cx);
                 self._repo_subscriptions.clear();
             }
@@ -8516,7 +8632,15 @@ impl GitPanel {
 
         let sha_string = entry.sha.to_string();
         let sha_shared: SharedString = sha_string.clone().into();
-        let short_sha: SharedString = sha_string[..7.min(sha_string.len())].to_string().into();
+        let query = self.history_query.as_str();
+        let sha_length = if sha_string.starts_with(query) {
+            7.max(query.len())
+        } else {
+            7
+        };
+        let short_sha: SharedString = sha_string[..sha_length.min(sha_string.len())]
+            .to_string()
+            .into();
         let tag_names = entry.tag_names;
 
         let (subject, author_name, author_email, timestamp): (
@@ -8591,8 +8715,7 @@ impl GitPanel {
                 .child(Icon::new(IconName::ArrowUp).size(IconSize::XSmall))
         });
 
-        let graph_style =
-            GitPanelSettings::get_global(cx).history_style == GitPanelHistoryStyle::Graph;
+        let graph_style = self.history_uses_graph(cx);
         // The graph row has no room for the SHA and date, so the tooltip shows them.
         let tooltip_sha: SharedString = if graph_style {
             [
@@ -8657,7 +8780,12 @@ impl GitPanel {
                         .gap_1()
                         .w_full()
                         .min_w_0()
-                        .child(Label::new(subject).truncate())
+                        .child(
+                            self.history_query
+                                .label(subject.clone(), &subject, 0)
+                                .size(LabelSize::Default)
+                                .truncate(),
+                        )
                         .children(tags)
                         .children(unpushed),
                 )
@@ -8686,8 +8814,8 @@ impl GitPanel {
                             .child(dot_separator())
                         })
                         .child(
-                            Label::new(short_sha)
-                                .size(LabelSize::Small)
+                            self.history_query
+                                .label(short_sha, &sha_string, 0)
                                 .color(Color::Muted)
                                 .flex_none(),
                         ),
@@ -8716,7 +8844,7 @@ impl GitPanel {
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                this.history_selection = if event.modifiers.shift {
+                this.history_selection = if event.modifiers.shift && this.history_query.is_empty() {
                     let anchor = this
                         .history_selection
                         .map(|(anchor, _)| anchor)
@@ -8766,7 +8894,7 @@ impl GitPanel {
         window: &Window,
         cx: &App,
     ) -> E {
-        if GitPanelSettings::get_global(cx).history_style == GitPanelHistoryStyle::Graph {
+        if self.history_uses_graph(cx) {
             element
                 .relative()
                 .children(history_focus_outline(focused == Some(true), cx))
@@ -14178,9 +14306,13 @@ mod tests {
         .await;
         let project_a_commit: Oid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".parse().unwrap();
         let project_b_commit: Oid = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".parse().unwrap();
-        for (dot_git, sha) in [
-            (path!("/root/project-a/.git"), project_a_commit),
-            (path!("/root/project-b/.git"), project_b_commit),
+        for (dot_git, sha, subject) in [
+            (path!("/root/project-a/.git"), project_a_commit, "Add form"),
+            (
+                path!("/root/project-b/.git"),
+                project_b_commit,
+                "Update Redis",
+            ),
         ] {
             fs.with_git_state(Path::new(dot_git), false, |state| {
                 state.current_branch_name = None;
@@ -14192,6 +14324,21 @@ mod tests {
                 })];
             })
             .unwrap();
+            fs.set_commit_data(
+                Path::new(dot_git),
+                [(
+                    git::repository::CommitData {
+                        sha,
+                        parents: SmallVec::new(),
+                        author_name: "Author".into(),
+                        author_email: "author@example.com".into(),
+                        commit_timestamp: 1,
+                        subject: subject.into(),
+                        message: subject.into(),
+                    },
+                    false,
+                )],
+            );
         }
         fs.set_status_for_repo(
             Path::new(path!("/root/project-b/.git")),
@@ -14270,6 +14417,24 @@ mod tests {
                     .eq([project_b_commit])
             );
         });
+        panel.update_in(cx, |panel, window, cx| {
+            assert!(ChangedFilesSearch::popup(&panel.history_search, cx).is_none());
+            panel
+                .history_search
+                .read(cx)
+                .focus_handle()
+                .clone()
+                .focus(window, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("r e d i s");
+        cx.executor().advance_clock(UPDATE_DEBOUNCE);
+        cx.run_until_parked();
+        panel.read_with(cx, |panel, _| {
+            assert_eq!(panel.history_query.as_str(), "redis");
+            assert!(panel.history_search_matches.contains(&project_b_commit));
+            assert_eq!(*panel.history_rows, [HistoryRow::Commit(0)]);
+        });
         let project_a_row = cx
             .debug_bounds("repository-row-project-a")
             .expect("project-a should be listed on the History tab");
@@ -14277,6 +14442,8 @@ mod tests {
         cx.run_until_parked();
         panel.read_with(cx, |panel, cx| {
             assert_eq!(panel.active_tab, GitPanelTab::History);
+            assert!(panel.history_query.is_empty());
+            assert!(ChangedFilesSearch::popup(&panel.history_search, cx).is_none());
             assert_eq!(panel.active_repository.as_ref(), Some(&repository_a));
             assert_eq!(
                 panel.project.read(cx).active_repository(cx),

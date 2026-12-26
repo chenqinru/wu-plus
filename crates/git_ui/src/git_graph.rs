@@ -227,10 +227,21 @@ impl ChangedFilesSearch {
         cx: &mut Context<T>,
         reset_scroll: impl Fn(&mut T) + 'static,
     ) -> Entity<Self> {
+        Self::new_with_placeholder(window, cx, t!("Search changed files…"), move |this, _| {
+            reset_scroll(this)
+        })
+    }
+
+    pub(crate) fn new_with_placeholder<T: 'static>(
+        window: &mut Window,
+        cx: &mut Context<T>,
+        placeholder: SharedString,
+        on_edit: impl Fn(&mut T, &mut Context<T>) + 'static,
+    ) -> Entity<Self> {
         let search = cx.new(|cx| {
             let editor = cx.new(|cx| {
                 let mut editor = Editor::single_line(window, cx);
-                editor.set_placeholder_text(&t!("Search changed files…"), window, cx);
+                editor.set_placeholder_text(&placeholder, window, cx);
                 editor
             });
             let focus = cx.focus_handle();
@@ -247,7 +258,7 @@ impl ChangedFilesSearch {
         let editor = search.read(cx).editor.clone();
         cx.subscribe(&editor, move |this, _, event, cx| {
             if matches!(event, EditorEvent::BufferEdited) {
-                reset_scroll(this);
+                on_edit(this, cx);
                 cx.notify();
             }
         })
@@ -290,7 +301,7 @@ impl ChangedFilesSearch {
         cx.notify();
     }
 
-    fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.active {
             self.active = false;
             self.editor
@@ -338,10 +349,18 @@ impl ChangedFilesSearch {
     }
 
     pub fn button(search: &Entity<Self>) -> IconButton {
+        Self::search_button(search, "search-changed-files", t!("Search changed files…"))
+    }
+
+    pub(crate) fn search_button(
+        search: &Entity<Self>,
+        id: &'static str,
+        label: SharedString,
+    ) -> IconButton {
         let search = search.clone();
-        IconButton::new("search-changed-files", IconName::MagnifyingGlass)
+        IconButton::new(id, IconName::MagnifyingGlass)
             .icon_size(IconSize::Small)
-            .tooltip(Tooltip::text(t!("Search changed files…")))
+            .tooltip(Tooltip::text(label))
             .on_click(move |_, window, cx| {
                 search.update(cx, |search, cx| search.open(None, window, cx));
             })
@@ -390,7 +409,7 @@ impl ChangedFilesSearch {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct ChangedFilesQuery(String);
 
 impl ChangedFilesQuery {
@@ -400,6 +419,10 @@ impl ChangedFilesQuery {
 
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
     }
 
     pub fn matches(&self, path: &str) -> bool {
