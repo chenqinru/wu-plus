@@ -2011,16 +2011,16 @@ pub fn project_icon(
     remote.map(remote_connection_identity).hash(&mut hasher);
     let hue = HUES[(hasher.finish() % HUES.len() as u64) as usize] / 360.;
     let (background, foreground) = if cx.theme().appearance().is_light() {
-        (hsla(hue, 0.53, 0.84, 1.), hsla(hue, 0.65, 0.25, 1.))
+        (hsla(hue, 0.30, 0.87, 1.), hsla(hue, 0.36, 0.29, 1.))
     } else {
-        (hsla(hue, 0.52, 0.30, 1.), hsla(hue, 0.66, 0.90, 1.))
+        (hsla(hue, 0.28, 0.27, 1.), hsla(hue, 0.36, 0.85, 1.))
     };
 
     let badge = h_flex()
         .size(size)
         .flex_none()
         .justify_center()
-        .rounded_sm()
+        .rounded(size * 0.28)
         .bg(background)
         .text_size(size * 0.51)
         .line_height(size)
