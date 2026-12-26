@@ -3705,6 +3705,7 @@ impl GitPanel {
         &self,
         entry: &GitTreeDirEntry,
         repo: &Repository,
+        query: &ChangedFilesQuery,
     ) -> StageStatus {
         let GitPanelViewMode::Tree(tree_state) = &self.view_mode else {
             util::debug_panic!("We should never render a directory entry while in flat view mode");
@@ -3718,8 +3719,13 @@ impl GitPanel {
         let show_placeholders = self.show_placeholders && !self.has_staged_changes();
         let mut fully_staged_count = 0usize;
         let mut any_staged_or_partially_staged = false;
+        let mut count = 0;
 
-        for descendant in descendants {
+        for descendant in descendants
+            .iter()
+            .filter(|entry| query.matches(entry.repo_path.as_unix_str()))
+        {
+            count += 1;
             if show_placeholders && !descendant.status.is_created() {
                 fully_staged_count += 1;
                 any_staged_or_partially_staged = true;
@@ -3737,9 +3743,9 @@ impl GitPanel {
             }
         }
 
-        if descendants.is_empty() {
+        if count == 0 {
             StageStatus::Unstaged
-        } else if fully_staged_count == descendants.len() {
+        } else if fully_staged_count == count {
             StageStatus::Staged
         } else if any_staged_or_partially_staged {
             StageStatus::PartiallyStaged
@@ -3768,6 +3774,7 @@ impl GitPanel {
         };
         let mut set_anchor: Option<RepoPath> = None;
         let mut clear_anchor = None;
+        let query = self.changed_files_search.read(cx).query(cx);
 
         let (stage, repo_paths) = {
             let repo = active_repository.read(cx);
@@ -3794,14 +3801,15 @@ impl GitPanel {
                     let goal_staged_state = match intent {
                         StageIntent::Stage => true,
                         StageIntent::Unstage => false,
-                        StageIntent::Toggle => !self.header_state(section.header).selected(),
+                        StageIntent::Toggle => {
+                            !self.header_checkbox(section, repo, &query).1.selected()
+                        }
                     };
                     let entries = self
-                        .change_entries_by_path()
+                        .matching_header_entries(section, repo, &query)
                         .filter(|status_entry| {
-                            section.contains(status_entry, &repo)
-                                && GitPanel::stage_status_for_entry(status_entry, &repo).as_bool()
-                                    != Some(goal_staged_state)
+                            GitPanel::stage_status_for_entry(status_entry, &repo).as_bool()
+                                != Some(goal_staged_state)
                         })
                         .cloned()
                         .collect::<Vec<_>>();
@@ -3809,8 +3817,8 @@ impl GitPanel {
                     (goal_staged_state, entries)
                 }
                 GitListEntry::Directory(entry) => {
-                    let goal_stage =
-                        intent.resolve_with(|| self.stage_status_for_directory(entry, repo));
+                    let goal_stage = intent
+                        .resolve_with(|| self.stage_status_for_directory(entry, repo, &query));
                     let goal_staged_state = if goal_stage {
                         StageStatus::Staged
                     } else {
@@ -3821,13 +3829,14 @@ impl GitPanel {
                         .view_mode
                         .tree_state()
                         .and_then(|state| state.directory_descendants.get(&entry.key))
-                        .cloned()
-                        .unwrap_or_default()
                         .into_iter()
+                        .flatten()
                         .filter(|status_entry| {
-                            GitPanel::stage_status_for_entry(status_entry, &repo)
-                                != goal_staged_state
+                            query.matches(status_entry.repo_path.as_unix_str())
+                                && GitPanel::stage_status_for_entry(status_entry, &repo)
+                                    != goal_staged_state
                         })
+                        .cloned()
                         .collect::<Vec<_>>();
                     (goal_stage, entries)
                 }
@@ -6164,6 +6173,63 @@ impl GitPanel {
         }
     }
 
+    fn matching_header_entries<'a>(
+        &'a self,
+        header: &'a GitHeaderEntry,
+        repo: &'a Repository,
+        query: &'a ChangedFilesQuery,
+    ) -> impl Iterator<Item = &'a GitStatusEntry> {
+        self.change_entries_by_path().filter(|entry| {
+            if query.is_empty() {
+                header.contains(entry, repo)
+            } else {
+                query.matches(entry.repo_path.as_unix_str())
+                    && self
+                        .projected_entries_by_path
+                        .get(&entry.repo_path)
+                        .is_some_and(|entries| {
+                            entries.iter().any(|entry| entry.section == header.header)
+                        })
+            }
+        })
+    }
+
+    fn header_checkbox(
+        &self,
+        header: &GitHeaderEntry,
+        repo: &Repository,
+        query: &ChangedFilesQuery,
+    ) -> (usize, ToggleState) {
+        if query.is_empty() {
+            return (
+                self.section_file_counts
+                    .get(&header.header)
+                    .copied()
+                    .unwrap_or_default(),
+                self.header_state(header.header),
+            );
+        }
+        let mut count = 0;
+        let mut staged = 0;
+        let mut has_partial = false;
+        for entry in self.matching_header_entries(header, repo, query) {
+            count += 1;
+            match Self::stage_status_for_entry(entry, repo) {
+                StageStatus::Staged => staged += 1,
+                StageStatus::PartiallyStaged => has_partial = true,
+                StageStatus::Unstaged => {}
+            }
+        }
+        let state = if count > 0 && staged == count {
+            ToggleState::Selected
+        } else if staged > 0 || has_partial {
+            ToggleState::Indeterminate
+        } else {
+            ToggleState::Unselected
+        };
+        (count, state)
+    }
+
     fn nearest_file_row_in_section(&self, index: usize, section: Section) -> Option<usize> {
         let mut current_section = None;
         let mut previous = None;
@@ -6327,7 +6393,11 @@ impl GitPanel {
         let repo = repo.read(cx);
         match entry {
             GitListEntry::Directory(directory) => {
-                self.stage_status_for_directory(directory, repo) == StageStatus::Staged
+                self.stage_status_for_directory(
+                    directory,
+                    repo,
+                    &self.changed_files_search.read(cx).query(cx),
+                ) == StageStatus::Staged
             }
             entry => entry.status_entry().is_some_and(|status_entry| {
                 GitPanel::stage_status_for_entry(status_entry, repo) == StageStatus::Staged
@@ -7721,6 +7791,7 @@ impl GitPanel {
                     .overflow_hidden()
                     .children(self.render_history_header(cx))
                     .children(ChangedFilesSearch::popup(&self.history_search, cx))
+                    .children(self.render_context_menu())
                     .map(|this| {
                         let has_repo = self.active_repository.is_some();
                         match &self.commit_history {
@@ -8071,12 +8142,17 @@ impl GitPanel {
         if query == self.history_query {
             return;
         }
-        self.history_query = query.clone();
-        self.history_search_task = None;
+        self.history_query = query;
         self.history_search_matches.clear();
         self.history_selection = None;
         let anchor = self.history_anchor();
         self.rebuild_history_rows(anchor, cx);
+        self.run_history_search(cx);
+    }
+
+    fn run_history_search(&mut self, cx: &mut Context<Self>) {
+        self.history_search_task = None;
+        let query = self.history_query.clone();
         if query.is_empty() {
             return;
         }
@@ -8512,6 +8588,9 @@ impl GitPanel {
         }
         self.commit_history = commit_history;
         self.rebuild_history_rows(anchor, cx);
+        if !self.history_query.is_empty() {
+            self.run_history_search(cx);
+        }
     }
 
     fn commit_history_log_source(
@@ -8587,9 +8666,14 @@ impl GitPanel {
         }
     }
 
-    fn history_row_is_focused(&self, row_index: usize, window: &Window) -> bool {
+    fn history_row_is_focused(&self, row_index: usize, window: &Window, cx: &App) -> bool {
         self.focused_history_entry == Some(row_index)
-            && self.focus_handle.is_focused(window)
+            && (self.focus_handle.is_focused(window)
+                || self
+                    .history_search
+                    .read(cx)
+                    .focus_handle()
+                    .is_focused(window))
             && self.history_keyboard_nav
     }
 
@@ -8765,7 +8849,7 @@ impl GitPanel {
                 .gap_0p5()
                 .border_1()
                 .border_color(gpui::transparent_black())
-                .when(self.history_row_is_focused(row_index, window), |this| {
+                .when(self.history_row_is_focused(row_index, window, cx), |this| {
                     this.border_color(cx.theme().colors().panel_focused_border)
                 })
                 .hover(|s| s.bg(cx.theme().colors().element_hover))
@@ -9014,7 +9098,7 @@ impl GitPanel {
             })
             .relative()
             .children(history_focus_outline(
-                self.history_row_is_focused(row_index, window),
+                self.history_row_is_focused(row_index, window, cx),
                 cx,
             ))
             .child(
@@ -9114,7 +9198,7 @@ impl GitPanel {
             .min_w_0()
             .pr_2()
             .gap_1p5();
-        let focused = self.history_row_is_focused(row_index, window);
+        let focused = self.history_row_is_focused(row_index, window, cx);
         self.history_file_row_frame(row, commit, Some(focused), window, cx)
             .hover(|s| s.bg(cx.theme().colors().element_hover))
             .child(git_status_icon(status))
@@ -9460,7 +9544,7 @@ impl GitPanel {
                                                 header,
                                                 has_write_access,
                                                 window,
-                                                searching,
+                                                &query,
                                                 cx,
                                             ));
                                         }
@@ -9525,7 +9609,7 @@ impl GitPanel {
         header: &GitHeaderEntry,
         has_write_access: bool,
         _window: &Window,
-        searching: bool,
+        query: &ChangedFilesQuery,
         cx: &Context<Self>,
     ) -> AnyElement {
         let id: ElementId = ElementId::Name(format!("header_{}", ix).into());
@@ -9535,25 +9619,21 @@ impl GitPanel {
         let weak = cx.weak_entity();
         let checkbox_weak = weak.clone();
         let stage_intent = StageIntent::for_section(section);
-        let toggle_state = stage_intent.checkbox_state(|| self.header_state(header.header));
+        let searching = !query.is_empty();
+        let (file_count, state) = self
+            .active_repository
+            .as_ref()
+            .map(|repo| self.header_checkbox(header, repo.read(cx), query))
+            .unwrap_or((0, ToggleState::Unselected));
+        let toggle_state = stage_intent.checkbox_state(|| state);
         let is_collapsed = !searching && self.collapsed_sections.contains(&section);
 
-        let all_conflicts_resolved = section == Section::Conflict
-            && self.conflicted_count > 0
-            && self.conflicted_staged_count == self.conflicted_count;
+        let all_conflicts_resolved = section == Section::Conflict && state.selected();
 
-        let section_is_empty = !self
-            .entries
-            .get(ix + 1)
-            .is_some_and(GitListEntry::is_selectable);
+        let section_is_empty = file_count == 0;
         let abortable_merge = (section == Section::Conflict)
             .then(|| self.active_repository.as_ref()?.read(cx).abortable_merge())
             .flatten();
-        let file_count = self
-            .section_file_counts
-            .get(&section)
-            .copied()
-            .unwrap_or_default();
 
         h_flex()
             .id(id)
@@ -10210,7 +10290,7 @@ impl GitPanel {
         };
 
         let stage_status = if let Some(repo) = &self.active_repository {
-            self.stage_status_for_directory(entry, repo.read(cx))
+            self.stage_status_for_directory(entry, repo.read(cx), query)
         } else {
             util::debug_panic!(
                 "Won't have entries to render without an active repository in Git Panel"
@@ -10702,7 +10782,9 @@ impl Render for GitPanel {
                             })
                             .map(|this| {
                                 if self.commit_editor_expanded {
-                                    return this.children(self.render_changes_header(window, cx));
+                                    return this
+                                        .children(self.render_changes_header(window, cx))
+                                        .children(self.render_context_menu());
                                 }
                                 this.child(
                                     ChangedFilesSearch::scope(
@@ -10717,6 +10799,7 @@ impl Render for GitPanel {
                                         &self.changed_files_search,
                                         cx,
                                     ))
+                                    .children(self.render_context_menu())
                                     .map(|this| {
                                         if let Some(repo) = self.active_repository.clone()
                                             && has_entries
@@ -10746,15 +10829,20 @@ impl Render for GitPanel {
                     })
                     .into_any_element(),
             )
-            .children(self.context_menu.as_ref().map(|context_menu| {
-                deferred(
-                    anchored()
-                        .position(context_menu.position)
-                        .anchor(Anchor::TopLeft)
-                        .child(context_menu.menu.clone()),
-                )
-                .with_priority(1)
-            }))
+    }
+}
+
+impl GitPanel {
+    fn render_context_menu(&self) -> Option<impl IntoElement> {
+        self.context_menu.as_ref().map(|context_menu| {
+            deferred(
+                anchored()
+                    .position(context_menu.position)
+                    .anchor(Anchor::TopLeft)
+                    .child(context_menu.menu.clone()),
+            )
+            .with_priority(1)
+        })
     }
 }
 
@@ -10795,12 +10883,12 @@ impl editor::Addon for GitPanelAddon {
 
 impl Panel for GitPanel {
     fn activation_focus_handle(&self, cx: &App) -> FocusHandle {
-        if self.active_tab == GitPanelTab::Changes
-            && (self.entries.is_empty() || self.commit_editor_expanded)
-        {
-            self.commit_editor.focus_handle(cx)
-        } else {
-            self.focus_handle.clone()
+        match self.active_tab {
+            GitPanelTab::History => self.history_search.read(cx).focus_handle().clone(),
+            GitPanelTab::Changes if self.entries.is_empty() || self.commit_editor_expanded => {
+                self.commit_editor.focus_handle(cx)
+            }
+            GitPanelTab::Changes => self.changed_files_search.read(cx).focus_handle().clone(),
         }
     }
 
@@ -14295,6 +14383,12 @@ mod tests {
     #[gpui::test]
     async fn test_repositories_section_switches_the_active_repository(cx: &mut TestAppContext) {
         init_test(cx);
+        cx.update(|cx| {
+            cx.bind_keys([
+                gpui::KeyBinding::new("escape", menu::Cancel, None),
+                gpui::KeyBinding::new("down", menu::SelectNext, None),
+            ])
+        });
         let fs = FakeFs::new(cx.background_executor.clone());
         fs.insert_tree(
             "/root",
@@ -14419,12 +14513,13 @@ mod tests {
         });
         panel.update_in(cx, |panel, window, cx| {
             assert!(ChangedFilesSearch::popup(&panel.history_search, cx).is_none());
-            panel
-                .history_search
-                .read(cx)
-                .focus_handle()
-                .clone()
-                .focus(window, cx);
+            assert!(
+                panel
+                    .history_search
+                    .read(cx)
+                    .focus_handle()
+                    .is_focused(window)
+            );
         });
         cx.run_until_parked();
         cx.simulate_keystrokes("r e d i s");
@@ -14434,6 +14529,67 @@ mod tests {
             assert_eq!(panel.history_query.as_str(), "redis");
             assert!(panel.history_search_matches.contains(&project_b_commit));
             assert_eq!(*panel.history_rows, [HistoryRow::Commit(0)]);
+        });
+        let new_commit: Oid = "cccccccccccccccccccccccccccccccccccccccc".parse().unwrap();
+        fs.set_commit_data(
+            Path::new(path!("/root/project-b/.git")),
+            [
+                (project_b_commit, "Update Redis"),
+                (new_commit, "Fix Redis"),
+            ]
+            .map(|(sha, subject)| {
+                (
+                    git::repository::CommitData {
+                        sha,
+                        parents: SmallVec::new(),
+                        author_name: "Author".into(),
+                        author_email: "author@example.com".into(),
+                        commit_timestamp: 1,
+                        subject: subject.into(),
+                        message: subject.into(),
+                    },
+                    false,
+                )
+            }),
+        );
+        panel.update(cx, |panel, cx| {
+            let mut history = panel.commit_history_entries().to_vec();
+            history.push(CommitHistoryEntry {
+                sha: new_commit,
+                tag_names: Vec::new(),
+            });
+            panel.set_commit_history(CommitHistory::Loaded(history.into()), cx);
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(UPDATE_DEBOUNCE);
+        cx.run_until_parked();
+        panel.update_in(cx, |panel, window, cx| {
+            assert!(panel.history_search_matches.contains(&new_commit));
+            assert_eq!(
+                *panel.history_rows,
+                [HistoryRow::Commit(0), HistoryRow::Commit(1)]
+            );
+            panel.deploy_history_context_menu(gpui::point(px(150.), px(150.)), 0, 0, window, cx);
+        });
+        cx.run_until_parked();
+        panel.update_in(cx, |panel, window, cx| {
+            assert_eq!(panel.history_query.as_str(), "redis");
+            let menu = panel.context_menu.as_ref().expect("history context menu");
+            assert!(menu.menu.focus_handle(cx).is_focused(window));
+        });
+        cx.simulate_keystrokes("escape");
+        panel.read_with(cx, |panel, _| {
+            assert!(panel.context_menu.is_none());
+            assert_eq!(panel.history_query.as_str(), "redis");
+        });
+        cx.simulate_keystrokes("escape");
+        cx.simulate_keystrokes("down");
+        panel.update_in(cx, |panel, window, cx| {
+            assert!(panel.history_query.is_empty());
+            let row = panel
+                .focused_history_entry
+                .expect("keyboard should focus a history row");
+            assert!(panel.history_row_is_focused(row, window, cx));
         });
         let project_a_row = cx
             .debug_bounds("repository-row-project-a")
@@ -14482,6 +14638,90 @@ mod tests {
         cx.run_until_parked();
 
         assert!(cx.debug_bounds("repositories-header").is_none());
+    }
+
+    #[gpui::test]
+    async fn test_search_scopes_directory_and_header_staging_to_matching_files(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    let git_panel = settings.git_panel.get_or_insert_default();
+                    git_panel.tree_view = Some(true);
+                    git_panel.group_by = Some(GitPanelGroupBy::Status);
+                });
+            });
+        });
+        let (_, project, workspace, panel, mut cx) = setup_git_panel_with_changes(
+            cx,
+            json!({ ".git": {}, "src": { "main.rs": "main", "lib.rs": "lib" } }),
+            &[
+                ("src/main.rs", StatusCode::Modified),
+                ("src/lib.rs", StatusCode::Modified),
+            ],
+        )
+        .await;
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.add_panel(panel.clone(), window, cx);
+            assert!(workspace.toggle_panel_focus::<GitPanel>(window, cx));
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("m a i n");
+        let staging = |panel: &GitPanel, cx: &App, path| {
+            panel
+                .active_repository
+                .as_ref()
+                .unwrap()
+                .read(cx)
+                .status_for_path(&RepoPath::new(path).unwrap())
+                .unwrap()
+                .status
+                .staging()
+        };
+        for (is_directory, expected) in
+            [(true, StageStatus::Staged), (false, StageStatus::Unstaged)]
+        {
+            panel.update_in(&mut cx, |panel, window, cx| {
+                let query = panel.changed_files_search.read(cx).query(cx);
+                assert_eq!(query.as_str(), "main");
+                let repository = panel.active_repository.as_ref().unwrap().read(cx);
+                let entry = panel
+                    .entries
+                    .iter()
+                    .find(|entry| {
+                        if is_directory {
+                            matches!(entry, GitListEntry::Directory(_))
+                        } else {
+                            matches!(entry, GitListEntry::Header(_))
+                        }
+                    })
+                    .unwrap()
+                    .clone();
+                match &entry {
+                    GitListEntry::Directory(directory) => assert_eq!(
+                        panel.stage_status_for_directory(directory, repository, &query),
+                        StageStatus::Unstaged
+                    ),
+                    GitListEntry::Header(header) => assert_eq!(
+                        panel.header_checkbox(header, repository, &query),
+                        (1, ToggleState::Selected)
+                    ),
+                    _ => unreachable!(),
+                }
+                panel.toggle_staged_for_entry(&entry, StageIntent::Toggle, window, cx);
+            });
+            cx.run_until_parked();
+            project
+                .update(&mut cx, |project, cx| project.git_scans_complete(cx))
+                .await;
+            cx.run_until_parked();
+            panel.read_with(&cx, |panel, cx| {
+                assert_eq!(staging(panel, cx, "src/main.rs"), expected);
+                assert_eq!(staging(panel, cx, "src/lib.rs"), StageStatus::Unstaged);
+            });
+        }
     }
 
     #[gpui::test]

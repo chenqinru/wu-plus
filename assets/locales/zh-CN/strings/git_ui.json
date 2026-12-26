@@ -136,6 +136,7 @@
   "Fetch: Already up to date": "获取：已是最新",
   "Fetched the missing commit history": "已获取缺失的提交历史记录",
   "Fetching…": "正在获取…",
+  "File does not exist": "文件不存在",
   "Filter Branches": "筛选分支",
   "Fold Commit Description": "折叠提交描述",
   "Force Delete": "强制删除",

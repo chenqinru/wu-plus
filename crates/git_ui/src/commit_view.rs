@@ -225,6 +225,16 @@ pub(crate) fn open_commit_range_file(
                 };
                 let before = find_file(before.await?)?;
                 let after = find_file(after.await?)?;
+                let old_label = if before.old_text.is_none() {
+                    t!("File does not exist").to_string()
+                } else {
+                    format!("{}^", oldest.display_short())
+                };
+                let new_label = if after.new_text.is_none() {
+                    t!("File does not exist").to_string()
+                } else {
+                    newest.display_short().to_string()
+                };
                 let (project, languages) = workspace.read_with(cx, |workspace, cx| {
                     let project = workspace.project().clone();
                     let languages = project.read(cx).languages().clone();
@@ -252,8 +262,8 @@ pub(crate) fn open_commit_range_file(
                         FileDiffView::new(old, new, diff, project, workspace_entity, window, cx)
                             .with_snapshot_labels(
                                 path.as_unix_str().to_string(),
-                                format!("{}^", oldest.display_short()),
-                                newest.display_short().to_string(),
+                                old_label,
+                                new_label,
                                 cx,
                             )
                     });

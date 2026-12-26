@@ -286,21 +286,9 @@ impl ChangedFilesSearch {
         &self.focus
     }
 
-    fn open(&mut self, initial: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+    fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.active = true;
-        self.editor.update(cx, |editor, cx| {
-            if let Some(initial) = initial {
-                let mut input = editor.text(cx);
-                input.push_str(initial);
-                editor.set_text(input, window, cx);
-                editor.move_to_end_of_line(
-                    &editor::actions::MoveToEndOfLine::default(),
-                    window,
-                    cx,
-                );
-            }
-            editor.focus_handle(cx).focus(window, cx);
-        });
+        self.editor.focus_handle(cx).focus(window, cx);
         cx.notify();
     }
 
@@ -319,22 +307,28 @@ impl ChangedFilesSearch {
         let cancel_search = search.clone();
         container
             .track_focus(&focus)
+            .child(
+                gpui::canvas(|_, _, _| {}, {
+                    let search = search.clone();
+                    move |bounds, _, window, cx| {
+                        window.handle_input(
+                            &focus,
+                            gpui::ElementInputHandler::new(bounds, search),
+                            cx,
+                        );
+                    }
+                })
+                .h_0()
+                .w_full()
+                .flex_none(),
+            )
             .on_key_down(move |event, window, cx| {
                 let key = &event.keystroke;
                 let shortcut = key.key == "f"
                     && key.modifiers.secondary()
                     && key.modifiers.number_of_modifiers() == 1;
-                let character = key.key_char.as_deref().filter(|text| {
-                    !key.modifiers.control
-                        && !key.modifiers.platform
-                        && text
-                            .chars()
-                            .any(|character| !character.is_control() && !character.is_whitespace())
-                });
-                if shortcut || character.is_some() && !key_search.read(cx).is_editing(window, cx) {
-                    key_search.update(cx, |search, cx| {
-                        search.open(if shortcut { None } else { character }, window, cx);
-                    });
+                if shortcut {
+                    key_search.update(cx, |search, cx| search.open(window, cx));
                     cx.stop_propagation();
                     window.prevent_default();
                 }
@@ -365,7 +359,7 @@ impl ChangedFilesSearch {
             .icon_size(IconSize::Small)
             .tooltip(Tooltip::text(label))
             .on_click(move |_, window, cx| {
-                search.update(cx, |search, cx| search.open(None, window, cx));
+                search.update(cx, |search, cx| search.open(window, cx));
             })
     }
 
@@ -409,6 +403,105 @@ impl ChangedFilesSearch {
                 )
                 .into_any_element(),
         )
+    }
+}
+
+// The hidden search needs a text input client so the platform can start IME
+// composition before the editor is visible.
+impl gpui::EntityInputHandler for ChangedFilesSearch {
+    fn text_for_range(
+        &mut self,
+        range: Range<usize>,
+        adjusted: &mut Option<Range<usize>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        self.editor.update(cx, |editor, cx| {
+            editor.text_for_range(range, adjusted, window, cx)
+        })
+    }
+
+    fn selected_text_range(
+        &mut self,
+        ignore_disabled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::UTF16Selection> {
+        self.editor.update(cx, |editor, cx| {
+            editor.selected_text_range(ignore_disabled, window, cx)
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        self.editor
+            .update(cx, |editor, cx| editor.marked_text_range(window, cx))
+    }
+
+    fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor
+            .update(cx, |editor, cx| editor.unmark_text(window, cx));
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.active && text.trim().is_empty() {
+            return;
+        }
+        self.open(window, cx);
+        self.editor.update(cx, |editor, cx| {
+            editor.replace_text_in_range(range, text, window, cx)
+        });
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        selection: Option<Range<usize>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.active && text.is_empty() {
+            return;
+        }
+        self.open(window, cx);
+        self.editor.update(cx, |editor, cx| {
+            editor.replace_and_mark_text_in_range(range, text, selection, window, cx)
+        });
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        range: Range<usize>,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        self.editor
+            .update(cx, |editor, cx| {
+                editor.bounds_for_range(range, bounds, window, cx)
+            })
+            .or(Some(bounds))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        point: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        self.editor.update(cx, |editor, cx| {
+            editor.character_index_for_point(point, window, cx)
+        })
     }
 }
 
@@ -1811,12 +1904,12 @@ struct CommitRangeFile {
     changes: Vec<CommitFileChange>,
 }
 
-pub fn combined_file_status(oldest: StatusCode, newest: StatusCode) -> StatusCode {
+fn combined_file_status(oldest: StatusCode, newest: StatusCode) -> Option<StatusCode> {
     match (oldest, newest) {
-        (StatusCode::Added, StatusCode::Deleted) => StatusCode::Modified,
-        (StatusCode::Added, _) => StatusCode::Added,
-        (_, StatusCode::Deleted) => StatusCode::Deleted,
-        _ => StatusCode::Modified,
+        (StatusCode::Added, StatusCode::Deleted) => None,
+        (StatusCode::Added, _) => Some(StatusCode::Added),
+        (_, StatusCode::Deleted) => Some(StatusCode::Deleted),
+        _ => Some(StatusCode::Modified),
     }
 }
 
@@ -3029,7 +3122,7 @@ impl GitGraph {
                     .into_iter()
                     .filter_map(|(path, changes)| {
                         let status =
-                            combined_file_status(changes.last()?.status, changes.first()?.status);
+                            combined_file_status(changes.last()?.status, changes.first()?.status)?;
                         Some(CommitRangeFile {
                             entry: ChangedFileEntry::from_path(path, status),
                             changes,
@@ -5722,6 +5815,15 @@ mod tests {
             theme_settings::init(theme::LoadThemes::JustBase, cx);
             crate::init(cx);
         });
+    }
+
+    #[test]
+    fn test_commit_range_omits_files_absent_at_both_ends() {
+        use StatusCode::{Added, Deleted, Modified};
+        assert_eq!(combined_file_status(Added, Deleted), None);
+        assert_eq!(combined_file_status(Added, Modified), Some(Added));
+        assert_eq!(combined_file_status(Modified, Deleted), Some(Deleted));
+        assert_eq!(combined_file_status(Deleted, Added), Some(Modified));
     }
 
     #[test]
@@ -8510,6 +8612,20 @@ mod tests {
             assert!(graph.changed_files_search.read(cx).query(cx).is_empty());
             assert!(graph.selected_rows().iter().eq([0, 2]));
         });
+        git_graph.update_in(cx, |graph, window, cx| {
+            use gpui::EntityInputHandler as _;
+            graph.changed_files_search.update(cx, |search, cx| {
+                assert!(search.focus.is_focused(window));
+                search.replace_and_mark_text_in_range(None, "ni", Some(2..2), window, cx);
+                assert!(search.active);
+                assert_eq!(search.marked_text_range(window, cx), Some(0..2));
+                assert_eq!(search.editor.read(cx).text(cx), "ni");
+                search.replace_text_in_range(None, "你", window, cx);
+                assert_eq!(search.editor.read(cx).text(cx), "你");
+                assert!(search.marked_text_range(window, cx).is_none());
+            });
+        });
+        cx.dispatch_action(Cancel);
         git_graph.update_in(cx, |graph, window, cx| {
             graph.handle_entry_click(2, &click, ScrollStrategy::Nearest, None, window, cx);
             assert!(graph.selected_rows().iter().eq([0]));

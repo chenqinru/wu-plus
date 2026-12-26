@@ -18,6 +18,7 @@ use workspace::{Item, ItemNavHistory};
 
 const CACHED_PANEL_REVISIONS: usize = 500;
 const CACHED_REVISION_STATS: usize = 32;
+const MAX_HISTORY_SEARCH_PAGES: usize = 10;
 
 #[derive(Default)]
 pub(super) struct PanelHistory {
@@ -92,6 +93,7 @@ struct History {
     next_before: Option<u64>,
     loaded: bool,
     failed: bool,
+    search_limited: bool,
     loading: Option<Task<()>>,
     interactive: bool,
     panel: HistoryList,
@@ -328,11 +330,24 @@ mod tests {
                     author: "Author".into(),
                     date: String::new(),
                     message: format!("Change {revision}"),
-                    paths: vec![ChangedPath {
+                    paths: std::iter::once(ChangedPath {
                         path: "/project/file.txt".into(),
                         kind: "file".into(),
                         action: "M".into(),
-                    }],
+                    })
+                    .chain(
+                        match revision {
+                            5 => Some("A"),
+                            12 => Some("D"),
+                            _ => None,
+                        }
+                        .map(|action| ChangedPath {
+                            path: "/project/transient.txt".into(),
+                            kind: "file".into(),
+                            action: action.into(),
+                        }),
+                    )
+                    .collect(),
                 })
                 .collect();
             log
@@ -485,7 +500,12 @@ mod tests {
                         false,
                     );
                     for (query, revision) in [("readme", 87), ("R61", 61), ("用户", 61)] {
-                        panel.search_panel_history(ChangedFilesQuery::from_text(query), window, cx);
+                        panel.search_panel_history(
+                            ChangedFilesQuery::from_text(query),
+                            false,
+                            window,
+                            cx,
+                        );
                         assert!(
                             panel
                                 .history
@@ -502,6 +522,106 @@ mod tests {
                 });
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    async fn sidebar_history_search_limits_requests_and_reloads_from_head(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let app_state = cx.update(workspace::AppState::test);
+        let project = project::Project::test(app_state.fs.clone(), [], cx).await;
+        let window = cx.add_window(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let root = PathBuf::from("checkout");
+        let page = |revision, next_before| Page {
+            revisions: vec![Revision {
+                revision,
+                author: String::new(),
+                date: String::new(),
+                message: "Fix issue".into(),
+                paths: Vec::new(),
+            }],
+            next_before,
+        };
+        let (panel, requests) = window
+            .update(cx, |_, window, cx| {
+                let workspace = cx.weak_entity();
+                let panel = cx.new(|cx| SvnPanel::new(workspace, project, None, window, cx));
+                let requests = panel.update(cx, |panel, cx| {
+                    panel.selected_root = Some(root.clone());
+                    panel.history.visible = true;
+                    panel.connecting = Some(
+                        Task::ready(Err(rpc::Error {
+                            kind: "test".into(),
+                            message: "Unexpected provider request".into(),
+                        }))
+                        .shared(),
+                    );
+                    panel
+                        .history
+                        .repositories
+                        .entry(root.clone())
+                        .or_default()
+                        .receive_in_panel(page(100, Some(99)), false);
+                    let requests = (1..=MAX_HISTORY_SEARCH_PAGES)
+                        .map(|offset| {
+                            let revision = 100 - offset as u64;
+                            panel.history_requests.share(
+                                &root,
+                                ".",
+                                Some(&revision.to_string()),
+                                || Task::ready(Ok(page(revision, Some(revision - 1)))),
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    panel.search_panel_history(
+                        ChangedFilesQuery::from_text("fix"),
+                        false,
+                        window,
+                        cx,
+                    );
+                    requests
+                });
+                (panel, requests)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(150));
+        cx.run_until_parked();
+        let head = window
+            .update(cx, |_, window, cx| {
+                panel.update(cx, |panel, cx| {
+                    let history = panel.history.active(&root).unwrap();
+                    assert_eq!(history.entries.len(), MAX_HISTORY_SEARCH_PAGES + 1);
+                    assert!(history.search_limited);
+                    assert!(!history.failed);
+                    assert!(history.loading.is_none());
+                    let head = panel
+                        .history_requests
+                        .share(&root, ".", None, || Task::ready(Ok(page(101, None))));
+                    panel.load_history(false, window, cx);
+                    let history = panel.history.active(&root).unwrap();
+                    assert!(history.entries.is_empty());
+                    assert!(!history.search_limited);
+                    head
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(150));
+        cx.run_until_parked();
+        panel.read_with(cx, |panel, _| {
+            let history = panel.history.active(&root).unwrap();
+            assert!(history.entries.iter().map(|entry| entry.revision).eq([101]));
+            assert!(!history.search_limited);
+            assert!(history.loading.is_none());
+            assert_eq!(
+                panel.history.unsearched(&root).unwrap().entries[0].revision,
+                101
+            );
+        });
+        drop((head, requests));
     }
 
     #[test]
@@ -774,19 +894,21 @@ impl SvnPanel {
             .as_ref()
             .is_none_or(|(current, _)| *current != query)
         {
-            self.search_panel_history(query, window, cx);
+            self.search_panel_history(query, false, window, cx);
         }
     }
 
     fn search_panel_history(
         &mut self,
         query: ChangedFilesQuery,
+        refresh: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(root) = self.selected_root.clone() else {
             return;
         };
+        let filtered = self.history.filtered.is_some();
         let path = self
             .history
             .filtered
@@ -797,10 +919,13 @@ impl SvnPanel {
         };
         let mut result = History::default();
         let mut before = None;
+        if refresh && let Some(history) = self.history.state_mut(&root, filtered) {
+            history.invalidate();
+        }
         if let Some(history) = self
             .history
             .unsearched(&root)
-            .filter(|history| history.loaded)
+            .filter(|history| !refresh && history.loaded)
         {
             let revisions = history
                 .entries
@@ -823,7 +948,7 @@ impl SvnPanel {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(150))
                     .await;
-                loop {
+                for page_index in 0..MAX_HISTORY_SEARCH_PAGES {
                     let revision = before.map(|revision| revision.to_string());
                     let fetch = panel.update(cx, |panel, cx| {
                         panel.request_history(&root, &path, revision.as_deref(), cx)
@@ -853,12 +978,29 @@ impl SvnPanel {
                         Err(_) => return,
                     };
                     let applied = panel.update(cx, |panel, cx| {
-                        let Some((_, history)) = panel
-                            .history
-                            .search
-                            .as_mut()
-                            .filter(|(current, _)| *current == query)
-                        else {
+                        if panel.selected_root.as_ref() != Some(&root)
+                            || panel
+                                .history
+                                .search
+                                .as_ref()
+                                .is_none_or(|(current, _)| *current != query)
+                        {
+                            return false;
+                        }
+                        if refresh
+                            && page_index == 0
+                            && let Ok(page) = &page
+                        {
+                            let cached = if filtered {
+                                panel.history.state_mut(&root, true)
+                            } else {
+                                Some(panel.history.repositories.entry(root.clone()).or_default())
+                            };
+                            if let Some(cached) = cached {
+                                cached.receive_in_panel(page.clone(), false);
+                            }
+                        }
+                        let Some((_, history)) = panel.history.search.as_mut() else {
                             return false;
                         };
                         match page {
@@ -866,7 +1008,8 @@ impl SvnPanel {
                                 before = page.next_before.take();
                                 page.revisions.retain(|entry| matches(entry, &query));
                                 history.receive_in_panel(page, true);
-                                if before.is_none() {
+                                if before.is_none() || page_index + 1 == MAX_HISTORY_SEARCH_PAGES {
+                                    history.search_limited = before.is_some();
                                     history.loading = None;
                                 }
                             }
@@ -929,7 +1072,7 @@ impl SvnPanel {
     ) {
         if let Some((query, _)) = &self.history.search {
             if !append {
-                self.search_panel_history(query.clone(), window, cx);
+                self.search_panel_history(query.clone(), true, window, cx);
                 cx.notify();
             }
             return;
@@ -1382,7 +1525,11 @@ impl SvnPanel {
                             .focus(window, cx);
                         this.preload_history(true, window, cx);
                     } else {
-                        this.focus.focus(window, cx);
+                        this.changed_files_search
+                            .read(cx)
+                            .focus_handle()
+                            .clone()
+                            .focus(window, cx);
                     }
                     cx.notify();
                 }))
@@ -1527,7 +1674,10 @@ impl SvnPanel {
             let failed = history.is_some_and(|history| history.failed);
             let loading = history.is_some_and(|history| history.loading.is_some())
                 || (self.scanning && history.is_none_or(|history| history.needs_load(false)));
-            let message = if loading && searching {
+            let limited = history.is_some_and(|history| history.search_limited);
+            let message = if limited {
+                t!("No matching revisions in the scanned history")
+            } else if loading && searching {
                 t!("Searching…")
             } else if loading {
                 t!("Loading Commit History…")
@@ -1547,6 +1697,9 @@ impl SvnPanel {
                                 panel.load_history(false, window, cx)
                             })),
                     )
+                })
+                .when(limited, |placeholder| {
+                    placeholder.child(self.history_search_limit(cx))
                 })
                 .into_any_element();
         };
@@ -1665,7 +1818,36 @@ impl SvnPanel {
                     )
                 },
             )
+            .when(history.search_limited, |panel| {
+                panel.child(self.history_search_limit(cx))
+            })
             .into_any_element()
+    }
+
+    fn history_search_limit(&self, cx: &Context<Self>) -> impl IntoElement {
+        v_flex()
+            .px_2()
+            .py_1()
+            .gap_1()
+            .child(
+                Label::new(t!(
+                    "Search reached the sidebar limit. Open SVN Log to continue."
+                ))
+                .size(LabelSize::Small)
+                .color(Color::Muted),
+            )
+            .child(
+                Button::new("svn-search-open-log", t!("Open SVN Log"))
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|panel, _, window, cx| {
+                        let path = panel
+                            .history
+                            .filtered
+                            .as_ref()
+                            .map(|(path, _)| path.clone());
+                        panel.open_log(path.as_deref().unwrap_or("."), window, cx);
+                    })),
+            )
     }
 
     fn render_history_row(
@@ -2158,6 +2340,7 @@ impl LogView {
             }
             self.commit_range_files = files
                 .into_values()
+                .filter(|file| !(file.added && file.deleted))
                 .map(|mut file| {
                     if file.revisions.len() > 1 {
                         file.path.action = match (file.added, file.deleted) {

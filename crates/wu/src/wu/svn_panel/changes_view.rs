@@ -201,17 +201,17 @@ impl<'a> Directory<'a> {
         directory.change = Some((index, change));
     }
 
-    fn committable_paths(&self, paths: &mut Vec<String>) {
+    fn committable_paths(&self, paths: &mut Vec<String>, query: &ChangedFilesQuery) {
         paths.extend(
             self.change
                 .into_iter()
                 .chain(self.files.iter().copied())
                 .map(|(_, change)| change)
-                .filter(|entry| entry.can_include_in_commit())
+                .filter(|entry| entry.can_include_in_commit() && query.matches(&entry.path))
                 .map(|entry| entry.path.clone()),
         );
         for child in self.children.values() {
-            child.committable_paths(paths);
+            child.committable_paths(paths, query);
         }
     }
 
@@ -255,12 +255,15 @@ impl<'a> Directory<'a> {
             let collapsed =
                 query.is_empty() && collapsed_directories.contains(&(section, path.clone()));
             let mut paths = Vec::new();
-            folder.committable_paths(&mut paths);
+            folder.committable_paths(&mut paths, query);
             output.push(Row::Directory {
                 section,
                 path: path.clone(),
                 depth,
-                change: folder.change.map(|(index, _)| index),
+                change: folder
+                    .change
+                    .filter(|(_, entry)| query.matches(&entry.path))
+                    .map(|(index, _)| index),
                 paths: paths.into(),
                 collapsed,
             });
@@ -560,7 +563,9 @@ impl SvnPanel {
             if section != Section::All {
                 let paths = entries
                     .iter()
-                    .filter(|(_, entry)| entry.can_include_in_commit())
+                    .filter(|(_, entry)| {
+                        entry.can_include_in_commit() && query.matches(&entry.path)
+                    })
                     .map(|(_, entry)| entry.path.clone())
                     .collect::<Vec<_>>();
                 rows.push(Row::Section {
@@ -641,8 +646,73 @@ mod tests {
         assert!(matches!(rows.as_slice(), [
             Row::Directory { collapsed: false, paths, .. },
             Row::Change { index: 0, .. }
-        ] if paths.len() == 2));
+        ] if paths.as_ref() == ["src/main.rs"]));
         assert!(collapsed.contains(&(Section::Tracked, "src".to_owned())));
         Ok(())
+    }
+
+    #[gpui::test]
+    async fn searched_groups_and_directories_only_check_matching_changes(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let app_state = cx.update(workspace::AppState::test);
+        let project = project::Project::test(app_state.fs.clone(), [], cx).await;
+        let window = cx.add_window(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        window
+            .update(cx, |_, window, cx| {
+                let workspace = cx.weak_entity();
+                let panel = cx.new(|cx| SvnPanel::new(workspace, project, None, window, cx));
+                panel.update(cx, |panel, cx| {
+                    let root = PathBuf::from("checkout");
+                    panel.selected_root = Some(root.clone());
+                    panel.repos = vec![Repo {
+                        copy: Copy {
+                            root,
+                            url: String::new(),
+                            repository_url: String::new(),
+                            revision: "1".into(),
+                        },
+                        entries: [("src", true), ("src/main.rs", false), ("src/lib.rs", false)]
+                            .map(|(path, is_dir)| {
+                                serde_json::from_value(json!({
+                            "path": path, "is_dir": is_dir, "item": "modified", "props": "none",
+                            "tree_conflicted": false, "file_external": false, "copied": false,
+                            "switched": false, "locked": false,
+                        })).unwrap()
+                            })
+                            .into(),
+                        error: None,
+                    }];
+                    panel.view_options.tree = true;
+                    panel.view_options.group = Group::Status;
+                    let query = ChangedFilesQuery::from_text("main");
+                    let rows = panel.change_rows(&query);
+                    assert!(matches!(rows.as_slice(), [
+                    Row::Section { section: Section::Tracked, paths: group, .. },
+                    Row::Directory { change: None, paths: directory, .. },
+                    Row::Change { index: 1, .. }
+                ] if group.as_ref() == ["src/main.rs"] && directory.as_ref() == ["src/main.rs"]));
+                    let [
+                        Row::Section { paths: group, .. },
+                        Row::Directory {
+                            paths: directory, ..
+                        },
+                        _,
+                    ] = rows.as_slice()
+                    else {
+                        unreachable!()
+                    };
+                    panel.select_paths(group.iter().cloned(), true, cx);
+                    assert!(panel.commit_selection().iter().eq(["src/main.rs"]));
+                    panel.selected_paths.insert("src/lib.rs".into());
+                    panel.select_paths(directory.iter().cloned(), false, cx);
+                    assert!(panel.commit_selection().iter().eq(["src/lib.rs"]));
+                    panel.view_options.tree = false;
+                    assert!(matches!(panel.change_rows(&query).as_slice(), [
+                    Row::Section { paths, .. }, Row::Change { index: 1, .. }
+                ] if paths.as_ref() == ["src/main.rs"]));
+                });
+            })
+            .unwrap();
     }
 }
