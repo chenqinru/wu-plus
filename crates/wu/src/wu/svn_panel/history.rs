@@ -199,6 +199,14 @@ struct ChangedPath {
     action: String,
 }
 
+#[derive(Clone)]
+struct CommitRangeFile {
+    path: ChangedPath,
+    revisions: Vec<u64>,
+    added: bool,
+    deleted: bool,
+}
+
 type HistoryTask = Task<Result<Page, rpc::Error>>;
 
 struct HistoryFetch {
@@ -277,7 +285,7 @@ mod tests {
     use super::*;
 
     #[gpui::test]
-    async fn svn_log_range_keeps_files_with_their_revision(cx: &mut gpui::TestAppContext) {
+    async fn svn_log_range_combines_changes_to_the_same_file(cx: &mut gpui::TestAppContext) {
         let app_state = cx.update(workspace::AppState::test);
         let project = project::Project::test(app_state.fs.clone(), [], cx).await;
         let (workspace, cx) =
@@ -315,13 +323,9 @@ mod tests {
             log.select_row(2, false, window, cx);
             log.select_row_with_mode(0, CommitLogSelectionMode::Range, false, window, cx);
             assert!(log.selected_rows().iter().eq([0, 1, 2]));
-            assert_eq!(
-                log.commit_range_rows
-                    .iter()
-                    .filter_map(|row| row.path.map(|_| row.revision))
-                    .collect::<Vec<_>>(),
-                vec![12, 10, 5],
-            );
+            assert_eq!(log.commit_range_files.len(), 1);
+            assert_eq!(log.commit_range_files[0].path.path, "/project/file.txt");
+            assert_eq!(log.commit_range_files[0].revisions, [12, 10, 5]);
         });
         cx.simulate_keystrokes("shift-down");
         log.read_with(cx, |log, _| assert!(log.selected_rows().iter().eq([1, 2])));
@@ -332,17 +336,13 @@ mod tests {
             log.click_row(0, &click, window, cx);
             log.click_row(1, &click, window, cx);
             assert!(log.selected_rows().iter().eq([0, 2]));
-            assert!(
-                log.commit_range_rows
-                    .iter()
-                    .filter_map(|row| row.path.map(|_| row.revision))
-                    .eq([12, 5])
-            );
+            assert_eq!(log.commit_range_files.len(), 1);
+            assert_eq!(log.commit_range_files[0].revisions, [12, 5]);
             log.select_row(0, false, window, cx);
             assert!(log.selected_rows().iter().eq([0]));
             log.click_row(0, &click, window, cx);
             assert!(log.history.selected.is_none());
-            assert!(log.commit_range_rows.is_empty());
+            assert!(log.commit_range_files.is_empty());
         });
     }
 
@@ -995,6 +995,41 @@ impl SvnPanel {
         self.request_revision_review(root, revision, target, true, false, window, cx);
     }
 
+    fn open_revision_file_range(
+        &mut self,
+        root: PathBuf,
+        file: &CommitRangeFile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.client.clone().filter(|_| self.enabled && !self.busy) else {
+            return;
+        };
+        let (Some(&oldest), Some(&newest)) = (file.revisions.last(), file.revisions.first()) else {
+            return;
+        };
+        let Some(from) = oldest.checked_sub(1) else {
+            return;
+        };
+        let url = self
+            .repos
+            .iter()
+            .find(|repo| repo.copy.root == root)
+            .map(|repo| repo.copy.url.clone());
+        let params = self.repository_params(
+            &root,
+            json!({
+                "operation": "revision_file_range",
+                "path": file.path.path,
+                "from": from,
+                "to": newest,
+                "added": file.added,
+                "deleted": file.deleted,
+            }),
+        );
+        self.request_preview(client, Some(root), params, Output::Diff, url, window, cx);
+    }
+
     pub(super) fn request_revision_review(
         &mut self,
         root: PathBuf,
@@ -1574,7 +1609,7 @@ struct LogView {
     nav_history: Option<ItemNavHistory>,
     history: History,
     commit_selection: CommitLogSelection<u64>,
-    commit_range_rows: Vec<HistoryRow>,
+    commit_range_files: Vec<CommitRangeFile>,
     search: Entity<Editor>,
     query: String,
     matches: Vec<usize>,
@@ -1643,7 +1678,7 @@ impl LogView {
             nav_history: None,
             history: History::default(),
             commit_selection: CommitLogSelection::default(),
-            commit_range_rows: Vec::new(),
+            commit_range_files: Vec::new(),
             search,
             query: String::new(),
             matches: Vec::new(),
@@ -1703,8 +1738,7 @@ impl LogView {
                                     Self::revision_row_in(entries, revision).is_some()
                                 });
                             this.rebuild_commit_range();
-                            if this.commit_range_rows.is_empty() && this.history.selected.is_some()
-                            {
+                            if this.selected_rows().count() == 1 {
                                 this.load_stats(window, cx);
                             } else {
                                 this.cancel_stats();
@@ -1778,23 +1812,39 @@ impl LogView {
     }
 
     fn rebuild_commit_range(&mut self) {
-        self.commit_range_rows.clear();
+        self.commit_range_files.clear();
         let rows = self.selected_rows();
         if rows.count() > 1 {
+            let mut files = BTreeMap::new();
             for entry in rows
                 .iter()
                 .filter_map(|index| self.history.entries.get(index))
             {
-                self.commit_range_rows.push(HistoryRow {
-                    revision: entry.revision,
-                    path: None,
-                });
-                self.commit_range_rows
-                    .extend((0..entry.paths.len()).map(|path| HistoryRow {
-                        revision: entry.revision,
-                        path: Some(path),
-                    }));
+                for path in entry.paths.iter().filter(|path| path.kind != "dir") {
+                    let file = files.entry(&path.path).or_insert_with(|| CommitRangeFile {
+                        path: path.clone(),
+                        revisions: Vec::new(),
+                        added: false,
+                        deleted: path.action == "D",
+                    });
+                    file.revisions.push(entry.revision);
+                    file.added = path.action == "A";
+                }
             }
+            self.commit_range_files = files
+                .into_values()
+                .map(|mut file| {
+                    if file.revisions.len() > 1 {
+                        file.path.action = match (file.added, file.deleted) {
+                            (true, false) => "A",
+                            (false, true) => "D",
+                            _ => "M",
+                        }
+                        .into();
+                    }
+                    file
+                })
+                .collect();
         }
     }
 
@@ -1834,7 +1884,7 @@ impl LogView {
             self.collapsed_paths.clear();
             self.details_scroll.set_offset(gpui::point(px(0.), px(0.)));
         }
-        if self.commit_range_rows.is_empty() && primary.is_some() {
+        if self.selected_rows().count() == 1 {
             self.load_stats(window, cx);
         } else {
             self.cancel_stats();
@@ -1900,7 +1950,7 @@ impl LogView {
     fn close_details(&mut self, cx: &mut Context<Self>) {
         self.history.selected = None;
         self.commit_selection = CommitLogSelection::default();
-        self.commit_range_rows.clear();
+        self.commit_range_files.clear();
         self.cancel_stats();
         cx.notify();
     }
@@ -1969,7 +2019,7 @@ impl LogView {
     }
 
     fn open_selected_revision(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.commit_range_rows.is_empty()
+        if self.selected_rows().count() == 1
             && let Some(revision) = self.history.selected
         {
             self.open_commit(revision, None, window, cx);
@@ -2086,6 +2136,13 @@ impl LogView {
                 }),
             ))
             .child(ui::Divider::horizontal())
+            .when(self.commit_range_files.is_empty(), |panel| {
+                panel.child(
+                    Label::new(t!("No changed files"))
+                        .color(Color::Muted)
+                        .mx_2(),
+                )
+            })
             .child(
                 div()
                     .relative()
@@ -2094,7 +2151,7 @@ impl LogView {
                     .child(
                         uniform_list(
                             "svn-log-commit-range-files",
-                            self.commit_range_rows.len(),
+                            self.commit_range_files.len(),
                             cx.processor(Self::commit_range_file_rows),
                         )
                         .size_full()
@@ -2112,29 +2169,56 @@ impl LogView {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         rows.filter_map(|index| {
-            let row = self.commit_range_rows.get(index)?;
-            let revision = row.revision;
-            let entry = self.history.entries.get(self.revision_row(revision)?)?;
-            Some(if let Some(path) = row.path {
-                self.changed_path_row(entry.paths.get(path)?, 1, true, revision, cx)
-            } else {
-                ui::ListItem::new(("svn-log-range-revision", index))
-                    .spacing(ui::ListItemSpacing::Sparse)
-                    .child(
-                        Label::new(format!("r{revision}"))
-                            .size(LabelSize::Small)
-                            .color(Color::Muted),
-                    )
-                    .child(
-                        Label::new(entry.message.lines().next().unwrap_or_default().to_owned())
-                            .size(LabelSize::Small)
-                            .truncate(),
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_commit(revision, None, window, cx);
-                    }))
-                    .into_any_element()
-            })
+            let file = self.commit_range_files.get(index)?;
+            if let [revision] = file.revisions.as_slice() {
+                return Some(self.changed_path_row(&file.path, 0, true, *revision, cx));
+            }
+            let panel = self.panel.clone();
+            let root = self.root.clone();
+            let row =
+                Self::changed_path_item(("svn-range-file", index).into(), &file.path, 0, true)
+                    .on_click({
+                        let panel = panel.clone();
+                        let root = root.clone();
+                        let file = file.clone();
+                        move |_, window, cx| {
+                            panel
+                                .update(cx, |panel, cx| {
+                                    panel.open_revision_file_range(root.clone(), &file, window, cx);
+                                })
+                                .log_err();
+                        }
+                    });
+            let file = file.clone();
+            Some(
+                right_click_menu(("svn-range-file-menu", index))
+                    .menu(move |window, cx| {
+                        ContextMenu::build(window, cx, |mut menu, _, _| {
+                            for &revision in &file.revisions {
+                                let panel = panel.clone();
+                                let root = root.clone();
+                                let path = file.path.path.clone();
+                                menu =
+                                    menu.entry(format!("r{revision}"), None, move |window, cx| {
+                                        panel
+                                            .update(cx, |panel, cx| {
+                                                panel.open_revision(
+                                                    root.clone(),
+                                                    revision,
+                                                    Some(path.clone()),
+                                                    window,
+                                                    cx,
+                                                );
+                                            })
+                                            .log_err();
+                                    });
+                            }
+                            menu
+                        })
+                    })
+                    .trigger(move |_, _, _| row)
+                    .into_any_element(),
+            )
         })
         .collect()
     }
@@ -2411,49 +2495,21 @@ impl LogView {
         revision: u64,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (parent, name) = change.path.rsplit_once('/').unwrap_or(("", &change.path));
-        let directory = change.kind == "dir";
-        let deleted = change.action == "D";
         let path = change.path.clone();
-        let action = change.action.clone();
-        let openable = !directory && matches!(action.as_str(), "A" | "D" | "M" | "R");
-        let row = ui::ListItem::new(format!("svn-log-change-{revision}-{path}"))
-            .spacing(ui::ListItemSpacing::Sparse)
-            .indent_level(depth)
-            .indent_step_size(px(20.))
-            .tooltip(Tooltip::text(path.clone()))
-            .start_slot(if directory {
-                Icon::new(IconName::Folder)
-                    .size(IconSize::Small)
-                    .color(Color::Muted)
-            } else {
-                panel_ui::status_icon(&action)
-            })
-            .child(
-                h_flex()
-                    .min_w_0()
-                    .gap_1p5()
-                    .child(
-                        Label::new(name.to_owned())
-                            .size(LabelSize::Small)
-                            .truncate()
-                            .when(deleted, Label::strikethrough),
-                    )
-                    .when(flat && !parent.is_empty(), |row| {
-                        row.child(
-                            Label::new(parent.to_owned())
-                                .size(LabelSize::Small)
-                                .color(Color::Muted)
-                                .truncate_middle(),
-                        )
-                    }),
-            )
-            .when(openable, |row| {
-                let path = path.clone();
-                row.on_click(cx.listener(move |this, _, window, cx| {
-                    this.open_commit(revision, Some(path.clone()), window, cx);
-                }))
-            });
+        let openable =
+            change.kind != "dir" && matches!(change.action.as_str(), "A" | "D" | "M" | "R");
+        let row = Self::changed_path_item(
+            format!("svn-log-change-{revision}-{path}").into(),
+            change,
+            depth,
+            flat,
+        )
+        .when(openable, |row| {
+            let path = path.clone();
+            row.on_click(cx.listener(move |this, _, window, cx| {
+                this.open_commit(revision, Some(path.clone()), window, cx);
+            }))
+        });
         let log = cx.weak_entity();
         right_click_menu(format!("svn-log-change-menu-{revision}-{path}"))
             .menu(move |window, cx| {
@@ -2476,6 +2532,46 @@ impl LogView {
             })
             .trigger(move |_, _, _| row)
             .into_any_element()
+    }
+
+    fn changed_path_item(
+        id: gpui::ElementId,
+        change: &ChangedPath,
+        depth: usize,
+        flat: bool,
+    ) -> ui::ListItem {
+        let (parent, name) = change.path.rsplit_once('/').unwrap_or(("", &change.path));
+        ui::ListItem::new(id)
+            .spacing(ui::ListItemSpacing::Sparse)
+            .indent_level(depth)
+            .indent_step_size(px(20.))
+            .tooltip(Tooltip::text(change.path.clone()))
+            .start_slot(if change.kind == "dir" {
+                Icon::new(IconName::Folder)
+                    .size(IconSize::Small)
+                    .color(Color::Muted)
+            } else {
+                panel_ui::status_icon(&change.action)
+            })
+            .child(
+                h_flex()
+                    .min_w_0()
+                    .gap_1p5()
+                    .child(
+                        Label::new(name.to_owned())
+                            .size(LabelSize::Small)
+                            .truncate()
+                            .when(change.action == "D", Label::strikethrough),
+                    )
+                    .when(flat && !parent.is_empty(), |row| {
+                        row.child(
+                            Label::new(parent.to_owned())
+                                .size(LabelSize::Small)
+                                .color(Color::Muted)
+                                .truncate_middle(),
+                        )
+                    }),
+            )
     }
 
     fn search_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {

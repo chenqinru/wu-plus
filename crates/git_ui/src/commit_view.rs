@@ -10,9 +10,10 @@ use futures_lite::future::yield_now;
 use git::repository::{CommitDetails, RepoPath};
 use git::status::{FileStatus, StatusCode, TrackedStatus};
 use git::{
-    BuildCommitPermalinkParams, GitHostingProviderRegistry, GitRemote, ParsedGitRemote,
+    BuildCommitPermalinkParams, GitHostingProviderRegistry, GitRemote, Oid, ParsedGitRemote,
     parse_git_remote_url,
 };
+use git_ui_core::file_diff_view::FileDiffView;
 use gpui::{
     AnyElement, App, AppContext as _, AsyncWindowContext, ClipboardItem, Context, Entity,
     EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, ParentElement,
@@ -28,7 +29,7 @@ use markdown::{Markdown, MarkdownElement};
 use multi_buffer::PathKey;
 use project::{
     Project, ProjectPath, WorktreeId,
-    git_store::{CommitDiff, Repository, UnshallowState},
+    git_store::{CommitDiff, CommitFile, Repository, UnshallowState},
 };
 use settings::{DiffViewStyle, Settings};
 use std::{
@@ -183,6 +184,82 @@ pub(crate) fn open_file_at_commit(
                         editor
                     });
                     workspace.add_item_to_active_pane(Box::new(editor), None, true, window, cx);
+                })
+            }
+        })
+        .detach_and_notify_err(workspace, window, cx);
+}
+
+pub(crate) fn open_commit_range_file(
+    path: RepoPath,
+    oldest: Oid,
+    newest: Oid,
+    repository: WeakEntity<Repository>,
+    workspace: WeakEntity<Workspace>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    window
+        .spawn(cx, {
+            let workspace = workspace.clone();
+            async move |cx| {
+                let load = |sha: Oid, cx: &mut AsyncWindowContext| {
+                    repository.update(cx, |repository, cx| {
+                        repository.load_commit_diff(sha.to_string(), false, cx)
+                    })
+                };
+                let before = load(oldest, cx)?;
+                let after = load(newest, cx)?;
+                let find_file = |diff: CommitDiff| -> Result<CommitFile> {
+                    let file = diff
+                        .files
+                        .into_iter()
+                        .find(|file| file.path == path)
+                        .with_context(|| t!("Couldn't load the changed files"))?;
+                    anyhow::ensure!(
+                        !file.is_binary,
+                        "{}",
+                        t!("No text diff is available for this file.")
+                    );
+                    Ok(file)
+                };
+                let before = find_file(before.await?)?;
+                let after = find_file(after.await?)?;
+                let (project, languages) = workspace.read_with(cx, |workspace, cx| {
+                    let project = workspace.project().clone();
+                    let languages = project.read(cx).languages().clone();
+                    (project, languages)
+                })?;
+                let language = languages
+                    .load_language_for_file_path(PathBuf::from(path.as_unix_str()).as_path())
+                    .await
+                    .ok();
+                let snapshot = |text: Option<String>, cx: &mut Context<Buffer>| {
+                    let mut text = text.unwrap_or_default();
+                    LineEnding::normalize(&mut text);
+                    let mut buffer = Buffer::local(text, cx);
+                    buffer.set_capability(Capability::ReadOnly, cx);
+                    buffer.set_language_registry(languages.clone());
+                    buffer.set_language(language.clone(), cx);
+                    buffer
+                };
+                let old = cx.new(|cx| snapshot(before.old_text, cx));
+                let new = cx.new(|cx| snapshot(after.new_text, cx));
+                let diff = git_ui_core::file_diff_view::build_buffer_diff(&old, &new, cx).await?;
+                workspace.update_in(cx, |workspace, window, cx| {
+                    let workspace_entity = cx.entity();
+                    let view = cx.new(|cx| {
+                        FileDiffView::new(old, new, diff, project, workspace_entity, window, cx)
+                            .with_snapshot_labels(
+                                path.as_unix_str().to_string(),
+                                format!("{}^", oldest.display_short()),
+                                newest.display_short().to_string(),
+                                cx,
+                            )
+                    });
+                    workspace.active_pane().update(cx, |pane, cx| {
+                        pane.add_preview_item(Box::new(view), window, cx);
+                    });
                 })
             }
         })

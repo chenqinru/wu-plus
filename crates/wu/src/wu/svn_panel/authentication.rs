@@ -14,7 +14,14 @@ fn request_uses_credentials(method: &str, params: &Value) -> bool {
         "status" => params["remote"].as_bool() == Some(true),
         "read" => match operation {
             Some("diff") => params["revision"].is_string(),
-            Some("history" | "revision_review" | "blame" | "branches" | "switch_targets") => true,
+            Some(
+                "history"
+                | "revision_review"
+                | "revision_file_range"
+                | "blame"
+                | "branches"
+                | "switch_targets",
+            ) => true,
             _ => false,
         },
         "write" => matches!(
@@ -295,7 +302,7 @@ pub(super) fn operation_label(operation: Option<&str>) -> SharedString {
         Some("switch_targets") => t!("Switch Branch"),
         Some("lock") => form::Kind::Lock.label(),
         Some("unlock") => t!("SVN Unlock"),
-        Some("revision_review") => t!("SVN History"),
+        Some("revision_review" | "revision_file_range") => t!("SVN History"),
         Some("worktree_diff") => t!("Working Copy Diff"),
         Some("conflict" | "resolve") => t!("Resolve SVN Conflict"),
         Some("add") => t!("SVN Add"),

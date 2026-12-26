@@ -526,6 +526,13 @@ enum Operation {
         include_files: bool,
         focus_path: Option<String>,
     },
+    RevisionFileRange {
+        path: String,
+        from: u64,
+        to: u64,
+        added: bool,
+        deleted: bool,
+    },
     Blame {
         path: String,
         revision: Option<String>,
@@ -554,6 +561,7 @@ pub(super) fn run(params: Read, cancellation: &Cancellation) -> Result<Value> {
         Operation::Diff { revision, .. } => revision.is_some(),
         Operation::History { .. }
         | Operation::RevisionReview { .. }
+        | Operation::RevisionFileRange { .. }
         | Operation::Blame { .. }
         | Operation::Branches { .. }
         | Operation::SwitchTargets => true,
@@ -735,6 +743,18 @@ pub(super) fn run(params: Read, cancellation: &Cancellation) -> Result<Value> {
             )?;
             review["warning"] = json!(warning());
             return Ok(review);
+        }
+        Operation::RevisionFileRange {
+            path,
+            from,
+            to,
+            added,
+            deleted,
+        } => {
+            let mut comparison =
+                revision_file_range(&copy, &path, from, to, added, deleted, &invoke)?;
+            comparison["warning"] = json!(warning());
+            return Ok(comparison);
         }
         Operation::Blame {
             path,
@@ -1317,6 +1337,78 @@ fn revision_file(
         }
         (Err(error), _) | (_, Err(error)) => Err(error),
     }
+}
+
+fn revision_file_range(
+    copy: &WorkingCopy,
+    path: &str,
+    from: u64,
+    to: u64,
+    added: bool,
+    deleted: bool,
+    invoke: &impl Fn(Vec<OsString>, Vec<OsString>) -> Result<String>,
+) -> Result<Value> {
+    if from >= to {
+        return Err(invalid("Select an SVN revision range."));
+    }
+    let address = history_file_url(copy, path)?;
+    let from_revision = from.to_string();
+    let to_revision = to.to_string();
+    let target = |revision: &str| format!("{address}@{revision}").into();
+    let properties = |revision: &str, absent| {
+        if absent {
+            Ok(BTreeMap::new())
+        } else {
+            read_properties(invoke, target(revision), Some(revision))
+        }
+    };
+    let base_properties = properties(&from_revision, added)?;
+    let head_properties = properties(&to_revision, deleted)?;
+    let from_label = format!("r{from}");
+    let to_label = format!("r{to}");
+    let path = path.trim_start_matches('/');
+    let details = property_diff(path, from_label.clone(), to_label.clone(), |head| {
+        Ok(if head {
+            head_properties.clone()
+        } else {
+            base_properties.clone()
+        })
+    })?;
+
+    let cat = |revision: &str, absent| {
+        if absent {
+            Ok(String::new())
+        } else {
+            invoke(flags(&["cat", "-r", revision]), vec![target(revision)])
+        }
+    };
+    let binary = [&base_properties, &head_properties]
+        .iter()
+        .any(|properties| {
+            properties.get("svn:mime-type").is_some_and(|mime| {
+                !mime.starts_with("text/")
+                    && !matches!(mime.as_str(), "image/x-xbitmap" | "image/x-xpixmap")
+            })
+        });
+    let (file, reason) = if binary {
+        (Value::Null, Some("binary"))
+    } else {
+        match (cat(&from_revision, added), cat(&to_revision, deleted)) {
+            (Ok(base), Ok(head)) => {
+                let changed = base != head;
+                let file = diff_pair(path, base, head, from_label, to_label);
+                let reason = (changed && file.is_null()).then_some("binary");
+                (file, reason)
+            }
+            (Err(error), _) | (_, Err(error))
+                if matches!(error.kind, "binary" | "output_limit") =>
+            {
+                (Value::Null, Some("binary"))
+            }
+            (Err(error), _) | (_, Err(error)) => return Err(error),
+        }
+    };
+    Ok(json!({"path":path,"file":file,"details":details,"reason":reason}))
 }
 
 fn revision_review(

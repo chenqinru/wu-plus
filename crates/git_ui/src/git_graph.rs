@@ -2,7 +2,7 @@ pub use crate::commit_context_menu::{CopyCommitSha, CopyCommitTag, OpenCommitVie
 use crate::{
     commit_context_menu::{CommitContextMenuData, CommitContextMenuSource, commit_context_menu},
     commit_tooltip::CommitAvatar,
-    commit_view::CommitView,
+    commit_view::{CommitView, open_commit_range_file},
     git_status_icon,
 };
 use collections::{BTreeMap, BTreeSet, HashMap, IndexSet};
@@ -57,7 +57,8 @@ use ui::{
     RedistributableColumnsState, ScrollableHandle, Table, TableInteractionState,
     TableRenderContext, TableResizeBehavior, Tooltip, WithScrollbar, bind_redistributable_columns,
     prelude::*, redistribute_hidden_fractions, redistribute_hidden_widths,
-    render_redistributable_columns_resize_handles, render_table_header, table_row::TableRow,
+    render_redistributable_columns_resize_handles, render_table_header, right_click_menu,
+    table_row::TableRow,
 };
 use util::{ResultExt, debug_panic};
 use workspace::{
@@ -216,12 +217,15 @@ struct ChangedFileEntry {
 
 impl ChangedFileEntry {
     fn from_commit_file(file: &CommitFile) -> Self {
-        let status = match (&file.old_text, &file.new_text) {
+        Self::from_path(file.path.clone(), Self::commit_file_status(file))
+    }
+
+    fn commit_file_status(file: &CommitFile) -> StatusCode {
+        match (&file.old_text, &file.new_text) {
             (None, Some(_)) => StatusCode::Added,
             (Some(_), None) => StatusCode::Deleted,
             _ => StatusCode::Modified,
-        };
-        Self::from_path(file.path.clone(), status)
+        }
     }
 
     fn from_path(path: RepoPath, status: StatusCode) -> Self {
@@ -278,6 +282,17 @@ impl ChangedFileEntry {
         workspace: WeakEntity<Workspace>,
         _cx: &App,
     ) -> AnyElement {
+        self.row(ix, depth, directory_label)
+            .on_click({
+                let entry = self.clone();
+                move |_, window, cx| {
+                    entry.open_in_commit_view(&commit_sha, &repository, &workspace, window, cx);
+                }
+            })
+            .into_any_element()
+    }
+
+    fn row(&self, ix: usize, depth: usize, directory_label: Option<SharedString>) -> ListItem {
         let file_name = self.file_name.clone();
         let dir_path = self.dir_path.clone();
 
@@ -307,13 +322,6 @@ impl ChangedFileEntry {
                 };
                 move |_, cx| Tooltip::with_meta(t!("View Changes"), None, meta.clone(), cx)
             })
-            .on_click({
-                let entry = self.clone();
-                move |_, window, cx| {
-                    entry.open_in_commit_view(&commit_sha, &repository, &workspace, window, cx);
-                }
-            })
-            .into_any_element()
     }
 }
 
@@ -1517,10 +1525,24 @@ struct DetailPanelCommitMessage {
     scroll_handle: ScrollHandle,
 }
 
-enum CommitRangeRow {
-    Commit(Oid),
-    File(SharedString, ChangedFileEntry),
-    Status(SharedString, Option<SharedString>),
+#[derive(Clone, Copy)]
+struct CommitFileChange {
+    sha: Oid,
+    status: StatusCode,
+}
+
+struct CommitRangeFile {
+    entry: ChangedFileEntry,
+    changes: Vec<CommitFileChange>,
+}
+
+pub fn combined_file_status(oldest: StatusCode, newest: StatusCode) -> StatusCode {
+    match (oldest, newest) {
+        (StatusCode::Added, StatusCode::Deleted) => StatusCode::Modified,
+        (StatusCode::Added, _) => StatusCode::Added,
+        (_, StatusCode::Deleted) => StatusCode::Deleted,
+        _ => StatusCode::Modified,
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1697,7 +1719,8 @@ pub struct GitGraph {
     column_visibility: TableRow<bool>,
     selected_entry_idx: Option<usize>,
     commit_selection: CommitLogSelection<usize>,
-    commit_range_rows: Vec<CommitRangeRow>,
+    commit_range_files: Vec<CommitRangeFile>,
+    commit_range_error: Option<SharedString>,
     hovered_entry_idx: Option<usize>,
     graph_canvas_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     log_source: LogSource,
@@ -1956,7 +1979,8 @@ impl GitGraph {
             column_visibility,
             selected_entry_idx: None,
             commit_selection: CommitLogSelection::default(),
-            commit_range_rows: Vec::new(),
+            commit_range_files: Vec::new(),
+            commit_range_error: None,
             hovered_entry_idx: None,
             graph_canvas_bounds: Rc::new(Cell::new(None)),
             selected_commit_diff: None,
@@ -2331,7 +2355,8 @@ impl GitGraph {
     fn clear_commit_selection(&mut self) {
         self.selected_entry_idx = None;
         self.commit_selection = CommitLogSelection::default();
-        self.commit_range_rows.clear();
+        self.commit_range_files.clear();
+        self.commit_range_error = None;
         self.selected_commit_diff = None;
         self.selected_commit_diff_stats = None;
         self._commit_diff_task = None;
@@ -2564,7 +2589,8 @@ impl GitGraph {
 
         self.selected_entry_idx = primary;
         self.commit_selection = selection;
-        self.commit_range_rows.clear();
+        self.commit_range_files.clear();
+        self.commit_range_error = None;
         self.selected_commit_diff = None;
         self.selected_commit_diff_stats = None;
         self._commit_diff_task = None;
@@ -2614,11 +2640,16 @@ impl GitGraph {
         repository: Entity<Repository>,
         cx: &mut Context<Self>,
     ) {
-        let commits = rows
+        let mut commits = rows
             .iter()
             .filter_map(|index| self.graph_data.commits.get(index).cloned())
             .collect::<Vec<_>>();
+        if self.log_order == LogOrder::ReverseChronological {
+            commits.reverse();
+        }
         self._commit_diff_task = Some(cx.spawn(async move |this, cx| {
+            let mut changes_by_path = BTreeMap::<RepoPath, Vec<CommitFileChange>>::new();
+            let mut first_error = None;
             for commit in commits {
                 let sha = commit.data.sha;
                 let files = if let Some(parent) = commit.data.parents.first() {
@@ -2636,9 +2667,7 @@ impl GitGraph {
                         .map_err(anyhow::Error::from)
                         .flatten()
                         .map(|tree| {
-                            let mut files = tree.entries.into_iter().collect::<Vec<_>>();
-                            files.sort_by(|a, b| a.0.cmp(&b.0));
-                            files
+                            tree.entries
                                 .into_iter()
                                 .map(|(path, status)| {
                                     let status = match status {
@@ -2646,7 +2675,7 @@ impl GitGraph {
                                         TreeDiffStatus::Deleted { .. } => StatusCode::Deleted,
                                         TreeDiffStatus::Modified { .. } => StatusCode::Modified,
                                     };
-                                    ChangedFileEntry::from_path(path, status)
+                                    (path, status)
                                 })
                                 .collect::<Vec<_>>()
                         })
@@ -2663,38 +2692,44 @@ impl GitGraph {
                             Ok(diff
                                 .files
                                 .iter()
-                                .map(ChangedFileEntry::from_commit_file)
+                                .map(|file| {
+                                    (
+                                        file.path.clone(),
+                                        ChangedFileEntry::commit_file_status(file),
+                                    )
+                                })
                                 .collect())
                         })
                 };
-                if this
-                    .update(cx, |this, cx| {
-                        this.commit_range_rows.push(CommitRangeRow::Commit(sha));
-                        match files {
-                            Ok(files) if files.is_empty() => this
-                                .commit_range_rows
-                                .push(CommitRangeRow::Status(t!("No changed files"), None)),
-                            Ok(files) => {
-                                let sha: SharedString = sha.to_string().into();
-                                this.commit_range_rows.extend(
-                                    files
-                                        .into_iter()
-                                        .map(|file| CommitRangeRow::File(sha.clone(), file)),
-                                );
-                            }
-                            Err(error) => this.commit_range_rows.push(CommitRangeRow::Status(
-                                t!("Couldn't load the changed files"),
-                                Some(error.to_string().into()),
-                            )),
+                match files {
+                    Ok(files) => {
+                        for (path, status) in files {
+                            changes_by_path
+                                .entry(path)
+                                .or_default()
+                                .push(CommitFileChange { sha, status });
                         }
-                        cx.notify();
-                    })
-                    .is_err()
-                {
-                    return;
+                    }
+                    Err(error) => {
+                        first_error.get_or_insert_with(|| {
+                            format!("{}: {error}", sha.display_short()).into()
+                        });
+                    }
                 }
             }
             this.update(cx, |this, cx| {
+                this.commit_range_files = changes_by_path
+                    .into_iter()
+                    .filter_map(|(path, changes)| {
+                        let status =
+                            combined_file_status(changes.last()?.status, changes.first()?.status);
+                        Some(CommitRangeFile {
+                            entry: ChangedFileEntry::from_path(path, status),
+                            changes,
+                        })
+                    })
+                    .collect();
+                this.commit_range_error = first_error;
                 this._commit_diff_task = None;
                 cx.notify();
             })
@@ -3247,6 +3282,29 @@ impl GitGraph {
             .when(self._commit_diff_task.is_some(), |panel| {
                 panel.child(Label::new(t!("Loading…")).color(Color::Muted).mx_2())
             })
+            .when_some(self.commit_range_error.clone(), |panel, error| {
+                panel.child(
+                    div()
+                        .id("git-range-load-error")
+                        .mx_2()
+                        .tooltip(Tooltip::text(error))
+                        .child(
+                            Label::new(t!("Couldn't load the changed files")).color(Color::Muted),
+                        ),
+                )
+            })
+            .when(
+                self._commit_diff_task.is_none()
+                    && self.commit_range_error.is_none()
+                    && self.commit_range_files.is_empty(),
+                |panel| {
+                    panel.child(
+                        Label::new(t!("No changed files"))
+                            .color(Color::Muted)
+                            .mx_2(),
+                    )
+                },
+            )
             .child(
                 div()
                     .relative()
@@ -3255,7 +3313,7 @@ impl GitGraph {
                     .child(
                         uniform_list(
                             "git-commit-range-files",
-                            self.commit_range_rows.len(),
+                            self.commit_range_files.len(),
                             cx.processor(Self::render_commit_range_rows),
                         )
                         .size_full()
@@ -3276,64 +3334,68 @@ impl GitGraph {
             return Vec::new();
         };
         rows.filter_map(|index| {
-            Some(match self.commit_range_rows.get(index)? {
-                CommitRangeRow::Commit(sha) => {
-                    let sha = *sha;
-                    let subject = repository.update(cx, |repository, cx| {
-                        match repository.fetch_commit_data(sha, false, cx) {
-                            CommitDataState::Loaded(commit) => commit.subject.clone(),
-                            CommitDataState::Loading(_) => t!("Loading…"),
-                        }
-                    });
-                    ListItem::new(("git-range-commit", index))
-                        .spacing(ListItemSpacing::Sparse)
-                        .child(
-                            Label::new(sha.display_short().to_string())
-                                .size(LabelSize::Small)
-                                .color(Color::Muted),
-                        )
-                        .child(Label::new(subject).size(LabelSize::Small).truncate())
-                        .on_click({
-                            let repository = repository.downgrade();
-                            let workspace = self.workspace.clone();
-                            move |_, window, cx| {
-                                CommitView::open(
-                                    sha.to_string(),
-                                    repository.clone(),
-                                    workspace.clone(),
-                                    None,
-                                    None,
-                                    window,
-                                    cx,
-                                );
-                            }
-                        })
-                        .into_any_element()
-                }
-                CommitRangeRow::File(sha, file) => file.render(
+            let file = self.commit_range_files.get(index)?;
+            let newest = file.changes.first()?.sha;
+            let oldest = file.changes.last()?.sha;
+            let entry = &file.entry;
+            let directory = (!entry.dir_path.is_empty()).then(|| entry.dir_path.clone());
+            let repository = repository.downgrade();
+            let workspace = self.workspace.clone();
+            if oldest == newest {
+                return Some(entry.render(
                     index,
-                    1,
-                    (!file.dir_path.is_empty()).then(|| file.dir_path.clone()),
-                    sha.clone(),
-                    repository.downgrade(),
-                    self.workspace.clone(),
+                    0,
+                    directory,
+                    newest.to_string().into(),
+                    repository,
+                    workspace,
                     cx,
-                ),
-                CommitRangeRow::Status(message, error) => {
-                    ListItem::new(("git-range-status", index))
-                        .spacing(ListItemSpacing::Sparse)
-                        .indent_level(1)
-                        .child(
-                            Label::new(message.clone())
-                                .size(LabelSize::Small)
-                                .color(Color::Muted),
-                        )
-                        .when_some(error.clone(), |row, error| {
-                            row.tooltip(Tooltip::text(error))
-                        })
-                        .into_any_element()
+                ));
+            }
+            let row = entry.row(index, 0, directory).on_click({
+                let path = entry.repo_path.clone();
+                let repository = repository.clone();
+                let workspace = workspace.clone();
+                move |_, window, cx| {
+                    open_commit_range_file(
+                        path.clone(),
+                        oldest,
+                        newest,
+                        repository.clone(),
+                        workspace.clone(),
+                        window,
+                        cx,
+                    );
                 }
-            })
+            });
+            let changes = file.changes.clone();
+            let entry = entry.clone();
+            Some(
+                right_click_menu(("git-range-file-menu", index))
+                    .menu(move |window, cx| {
+                        ContextMenu::build(window, cx, |mut menu, _, _| {
+                            for change in &changes {
+                                let entry = entry.clone();
+                                let repository = repository.clone();
+                                let workspace = workspace.clone();
+                                let sha: SharedString = change.sha.to_string().into();
+                                let label = change.sha.display_short().to_string();
+                                menu = menu.entry(label, None, move |window, cx| {
+                                    entry.open_in_commit_view(
+                                        &sha,
+                                        &repository,
+                                        &workspace,
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }
+                            menu
+                        })
+                    })
+                    .trigger(move |_, _, _| row)
+                    .into_any_element(),
+            )
         })
         .collect()
     }
@@ -7931,24 +7993,17 @@ mod tests {
         cx.run_until_parked();
         git_graph.read_with(&*cx, |graph, _| {
             assert!(graph.selected_rows().iter().eq([0, 1, 2]));
-            let commits = graph
-                .commit_range_rows
-                .iter()
-                .filter_map(|row| match row {
-                    CommitRangeRow::Commit(sha) => Some(*sha),
-                    _ => None,
-                })
-                .collect::<Vec<_>>();
-            assert_eq!(
-                commits,
-                graph.graph_data.commits[..=2]
+            assert_eq!(graph.commit_range_files.len(), 1);
+            let file = &graph.commit_range_files[0];
+            assert_eq!(file.entry.repo_path.as_unix_str(), "file.txt");
+            assert!(
+                file.changes
                     .iter()
-                    .map(|commit| commit.data.sha)
-                    .collect::<Vec<_>>()
+                    .map(|change| change.sha)
+                    .eq(graph.graph_data.commits[..=2]
+                        .iter()
+                        .map(|commit| commit.data.sha))
             );
-            assert!(graph.commit_range_rows.iter().any(|row| matches!(
-                row, CommitRangeRow::File(_, file) if file.repo_path.as_unix_str() == "file.txt"
-            )));
         });
 
         cx.simulate_keystrokes("shift-up");
@@ -7961,7 +8016,7 @@ mod tests {
         cx.run_until_parked();
         git_graph.read_with(&*cx, |graph, _| {
             assert!(graph.selected_rows().iter().eq([1]));
-            assert!(graph.commit_range_rows.is_empty());
+            assert!(graph.commit_range_files.is_empty());
         });
 
         let mut click = gpui::MouseClickEvent::default();
@@ -7974,14 +8029,12 @@ mod tests {
         cx.run_until_parked();
         git_graph.read_with(&*cx, |graph, _| {
             assert!(graph.selected_rows().iter().eq([0, 2]));
+            assert_eq!(graph.commit_range_files.len(), 1);
             assert!(
-                graph
-                    .commit_range_rows
+                graph.commit_range_files[0]
+                    .changes
                     .iter()
-                    .filter_map(|row| match row {
-                        CommitRangeRow::Commit(sha) => Some(*sha),
-                        _ => None,
-                    })
+                    .map(|change| change.sha)
                     .eq([0, 2].map(|index| graph.graph_data.commits[index].data.sha))
             );
         });
@@ -7992,7 +8045,7 @@ mod tests {
             graph.handle_entry_click(0, &click, ScrollStrategy::Nearest, None, window, cx);
             assert_eq!(graph.selected_rows().count(), 0);
             assert_eq!(graph.selected_entry_idx, None);
-            assert!(graph.commit_range_rows.is_empty());
+            assert!(graph.commit_range_files.is_empty());
         });
     }
 

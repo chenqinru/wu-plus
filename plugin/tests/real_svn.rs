@@ -1658,6 +1658,24 @@ fn native_diff_snapshots_and_history_file_changes() {
     assert_eq!(files[1]["kind"], "properties");
     assert_eq!(files[1]["head"], "qa = review-ok\n");
 
+    let range = root_request(
+        "read",
+        root,
+        json!({"operation":"revision_file_range","path":"/trunk/text.txt","from":3,"to":6,"added":false,"deleted":false}),
+    );
+    assert_eq!(range["file"]["base"], initial);
+    assert_eq!(range["file"]["head"], "content and properties\n");
+    assert_eq!(range["file"]["from"], "r3");
+    assert_eq!(range["file"]["to"], "r6");
+    assert_eq!(range["details"]["head"], "qa = review-ok\n");
+    let deleted_range = root_request(
+        "read",
+        root,
+        json!({"operation":"revision_file_range","path":format!("/trunk/{name}"),"from":4,"to":6,"added":false,"deleted":true}),
+    );
+    assert_eq!(deleted_range["file"]["base"], "added content\n");
+    assert_eq!(deleted_range["file"]["head"], "");
+
     let moved = "renamed @.txt";
     root_request(
         "write",
