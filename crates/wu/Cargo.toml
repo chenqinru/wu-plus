@@ -57,6 +57,8 @@ path = "src/visual_test_runner.rs"
 required-features = ["visual-tests"]
 
 [dependencies]
+base64.workspace = true
+percent-encoding.workspace = true
 activity_indicator.workspace = true
 agent_chat.workspace = true
 anyhow.workspace = true
@@ -219,6 +221,7 @@ pkg-config = "0.3.22"
 
 [dev-dependencies]
 activity_indicator = { workspace = true, features = ["test-support"] }
+async_zip.workspace = true
 editor = { workspace = true, features = ["test-support"] }
 fs = { workspace = true, features = ["test-support"] }
 gpui = { workspace = true, features = ["test-support"] }
@@ -231,6 +234,7 @@ remote = { workspace = true, features = ["test-support"] }
 remote_server = { workspace = true, features = ["test-support"] }
 semver.workspace = true
 terminal_view = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true
 title_bar = { workspace = true, features = ["test-support"] }
 workspace = { workspace = true, features = ["test-support"] }
 image.workspace = true

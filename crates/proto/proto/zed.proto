@@ -417,7 +417,9 @@ message Envelope {
     GitAbortMerge git_abort_merge = 496;
     GitSquashCommits git_squash_commits = 497;
     GetTerminalShell get_terminal_shell = 498;
-    GetTerminalShellResponse get_terminal_shell_response = 499; // current max
+    GetTerminalShellResponse get_terminal_shell_response = 499;
+    GetCommitFileBytes get_commit_file_bytes = 500;
+    GetCommitFileBytesResponse get_commit_file_bytes_response = 501; // current max
   }
 
   reserved 87 to 88;

@@ -533,6 +533,10 @@ enum Operation {
         added: bool,
         deleted: bool,
     },
+    RevisionFileBytes {
+        path: String,
+        revision: u64,
+    },
     Blame {
         path: String,
         revision: Option<String>,
@@ -562,6 +566,7 @@ pub(super) fn run(params: Read, cancellation: &Cancellation) -> Result<Value> {
         Operation::History { .. }
         | Operation::RevisionReview { .. }
         | Operation::RevisionFileRange { .. }
+        | Operation::RevisionFileBytes { .. }
         | Operation::Blame { .. }
         | Operation::Branches { .. }
         | Operation::SwitchTargets => true,
@@ -755,6 +760,26 @@ pub(super) fn run(params: Read, cancellation: &Cancellation) -> Result<Value> {
                 revision_file_range(&copy, &path, from, to, added, deleted, &invoke)?;
             comparison["warning"] = json!(warning());
             return Ok(comparison);
+        }
+        Operation::RevisionFileBytes { path, revision } => {
+            use base64::Engine as _;
+            if revision == 0 {
+                return Err(invalid("Select a positive SVN revision."));
+            }
+            let url = history_file_url(&copy, &path)?;
+            let target = format!("{url}@{revision}");
+            let bytes = command_with(
+                Some(&copy.root),
+                flags(&["cat", "--ignore-keywords", "-r", &revision.to_string()]),
+                vec![target.into()],
+                &auth,
+                Some(&copy.repository_url),
+                cancellation,
+                process::run_bytes,
+            )?;
+            return Ok(
+                json!({"content": base64::engine::general_purpose::STANDARD.encode(bytes), "warning": warning()}),
+            );
         }
         Operation::Blame {
             path,
@@ -1244,7 +1269,11 @@ fn revision_file(
     if rev == 0 || !matches!(action, "A" | "D" | "M" | "R") {
         return Err(invalid("Select a file change in an SVN revision."));
     }
-    let address = history_file_url(copy, path)?;
+    let address = if directory && path == "/" {
+        copy.repository_url.clone()
+    } else {
+        history_file_url(copy, path)?
+    };
     let before = rev - 1;
     let content = |rev: u64| {
         invoke(
@@ -1366,7 +1395,7 @@ fn revision_file_range(
     let head_properties = properties(&to_revision, deleted)?;
     let from_label = format!("r{from}");
     let to_label = format!("r{to}");
-    let path = path.trim_start_matches('/');
+    let path = revision_path_key(path);
     let details = property_diff(path, from_label.clone(), to_label.clone(), |head| {
         Ok(if head {
             head_properties.clone()
@@ -1442,9 +1471,7 @@ fn revision_review(
             result => result,
         }
     };
-    let focus_path = focus_path
-        .filter(|_| include_files)
-        .map(|path| path.trim_start_matches('/'));
+    let focus_path = focus_path.filter(|_| include_files).map(revision_path_key);
     let stats = if focus_path.is_some() {
         None
     } else {
@@ -1497,7 +1524,7 @@ fn revision_review(
         let (Some(path), Some(action)) = (node.text(), node.attribute("action")) else {
             continue;
         };
-        let relative_path = path.trim_start_matches('/');
+        let relative_path = revision_path_key(path);
         if focus_path.is_some_and(|focus| focus != relative_path) {
             continue;
         }
@@ -1555,6 +1582,11 @@ fn revision_review(
         "limited":limited,
         "stats":stats,
     }))
+}
+
+fn revision_path_key(path: &str) -> &str {
+    let path = path.trim_start_matches('/');
+    if path.is_empty() { "." } else { path }
 }
 
 fn patch_has_properties(patch: &str) -> bool {

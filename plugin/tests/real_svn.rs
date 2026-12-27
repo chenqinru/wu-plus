@@ -193,6 +193,81 @@ fn commit_diff_includes_deleted_files_when_repository_is_unavailable() {
 }
 
 #[test]
+fn revision_file_bytes_reads_the_peg_revision_and_preserves_binary_data() {
+    use base64::Engine as _;
+    let fixture = Repos::new();
+    let root = &fixture.a;
+    let old = [0, 0xff, b'\r', b'\n', 0x80];
+    let new = [1, 0xfe, 0, b'\n'];
+    let path = "assets/test @.bin";
+    fs::create_dir(root.join("assets")).unwrap();
+    fs::write(root.join(path), old).unwrap();
+    svn(root, &["add", "assets"]);
+    svn(root, &["commit", "-m", "binary file"]);
+    fs::write(root.join(path), new).unwrap();
+    svn(root, &["commit", "-m", "update binary file"]);
+    svn(root, &["delete", "assets/test @.bin@"]);
+    svn(root, &["commit", "-m", "delete binary file"]);
+    for (revision, expected) in [(3, old.as_slice()), (4, new.as_slice())] {
+        let result = root_request(
+            "read",
+            root,
+            json!({"operation":"revision_file_bytes", "path":format!("/trunk/{path}"), "revision":revision}),
+        );
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(result["content"].as_str().unwrap())
+                .unwrap(),
+            expected
+        );
+    }
+    let error = handle("read", json!({"root":root, "operation":"revision_file_bytes", "path":"/trunk/../assets/test.bin", "revision":3}), &Cancellation::default()).unwrap_err();
+    assert_eq!(error.kind, "invalid_params");
+}
+
+#[test]
+fn revision_review_focus_uses_repository_paths_even_for_sibling_changes() {
+    let fixture = Repos::new();
+    let full = fixture.tmp.path().join("full-repository");
+    request(
+        "write",
+        json!({"operation":"checkout","url":fixture.url,"destination":full}),
+    );
+    fs::write(full.join("trunk/text.txt"), "changed in the checkout\n").unwrap();
+    fs::write(
+        full.join("branches/text.txt"),
+        "changed outside the checkout\n",
+    )
+    .unwrap();
+    svn(&full, &["add", "branches/text.txt"]);
+    svn(&full, &["propset", "example", "root", "."]);
+    svn(&full, &["propset", "example", "trunk", "trunk"]);
+    svn(&full, &["commit", "-m", "Change checkout and sibling"]);
+
+    for (target, key) in [
+        ("/trunk/text.txt", "trunk/text.txt"),
+        ("/branches/text.txt", "branches/text.txt"),
+        ("/trunk", "trunk"),
+        ("/", "."),
+    ] {
+        let focused = root_request(
+            "read",
+            &fixture.a,
+            json!({"operation":"revision_review", "revision":3, "include_files":true, "focus_path":target}),
+        );
+        let files = focused["files"].as_array().unwrap();
+        assert!(!files.is_empty(), "{target}: {focused}");
+        assert!(files.iter().all(|file| file["path"] == key), "{focused}");
+    }
+    let range = root_request(
+        "read",
+        &fixture.a,
+        json!({"operation":"revision_file_range","path":"/trunk/text.txt","from":2,"to":3,"added":false,"deleted":false}),
+    );
+    assert_eq!(range["file"]["path"], "trunk/text.txt");
+}
+
+#[test]
 fn commit_registers_only_selected_new_and_missing_files() {
     let fixture = Repos::new();
     let root = &fixture.a;
@@ -1201,6 +1276,27 @@ fn svnserve_authentication_failure_and_password_stdin() {
     let revision = svn(
         fixture.tmp.path(),
         &["info", "--show-item", "revision", &fixture.url],
+    );
+    let read_bytes = |password| {
+        handle(
+            "read",
+            json!({
+                "operation": "revision_file_bytes", "root": destination, "expected_url": url,
+                "path": "/trunk/text.txt", "revision": revision.trim().parse::<u64>().unwrap(),
+                "auth": {"username": "fixture-user", "password": password},
+            }),
+            &Cancellation::default(),
+        )
+    };
+    let denied = read_bytes("wrong-password").unwrap_err();
+    assert_eq!(denied.kind, "authentication", "{}", denied.message);
+    use base64::Engine as _;
+    let result = read_bytes("fixture-password").unwrap();
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(result["content"].as_str().unwrap())
+            .unwrap(),
+        b"original\nline two\n"
     );
     fs::write(destination.join("text.txt"), "authenticated edit\n").unwrap();
     let commit = |password, expected_url: &str| {

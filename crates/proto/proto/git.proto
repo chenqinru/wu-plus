@@ -647,6 +647,17 @@ message GetBlobContentResponse {
   string content = 1;
 }
 
+message GetCommitFileBytes {
+  uint64 project_id = 1;
+  uint64 repository_id = 2;
+  string path = 3;
+  string revision = 4;
+}
+
+message GetCommitFileBytesResponse {
+  bytes content = 1;
+}
+
 message LoadCommitTemplate {
   uint64 project_id = 1;
   uint64 repository_id = 2;

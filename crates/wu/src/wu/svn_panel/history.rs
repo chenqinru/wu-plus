@@ -1,5 +1,7 @@
 use super::*;
+use base64::Engine as _;
 use futures::future::WeakShared;
+use git_ui::commit_export::{self, ExportPlan};
 use git_ui::git_graph::{
     ChangedFilesQuery, ChangedFilesSearch, CommitLogSelection, CommitLogSelectionMode,
     SelectedCommitRows,
@@ -223,12 +225,157 @@ struct ChangedPath {
     action: String,
 }
 
+impl ChangedPath {
+    fn display_path(&self, prefix: Option<&str>) -> &str {
+        display_history_path(&self.path, prefix)
+    }
+}
+
 #[derive(Clone)]
 struct CommitRangeFile {
     path: ChangedPath,
     revisions: Vec<u64>,
     added: bool,
     deleted: bool,
+}
+
+fn svn_export_prefix(copy: &str, repository: &str) -> Option<String> {
+    let copy = url::Url::parse(copy).ok()?;
+    let repository = url::Url::parse(repository).ok()?;
+    if copy.scheme() != repository.scheme()
+        || copy.host() != repository.host()
+        || copy.port_or_known_default() != repository.port_or_known_default()
+    {
+        return None;
+    }
+    let suffix = copy
+        .path()
+        .trim_end_matches('/')
+        .strip_prefix(repository.path().trim_end_matches('/'))?;
+    if suffix.is_empty() {
+        return Some(String::new());
+    }
+    let suffix = suffix.strip_prefix('/')?;
+    let prefix = percent_encoding::percent_decode_str(suffix)
+        .decode_utf8()
+        .ok()?;
+    commit_export::validate_path(&prefix).ok()?;
+    Some(prefix.into_owned())
+}
+
+fn svn_export_path(path: &str, prefix: Option<&str>) -> anyhow::Result<String> {
+    let relative = path.strip_prefix('/').unwrap_or(path);
+    commit_export::validate_path(relative)?;
+    let relative = working_copy_relative_path(path, prefix)
+        .filter(|path| !path.is_empty())
+        .unwrap_or(relative);
+    commit_export::validate_path(relative)?;
+    Ok(relative.to_owned())
+}
+
+pub(super) fn display_history_path<'a>(path: &'a str, prefix: Option<&str>) -> &'a str {
+    match working_copy_relative_path(path, prefix) {
+        Some("") => ".",
+        Some(relative) => relative,
+        None => path,
+    }
+}
+
+fn working_copy_relative_path<'a>(path: &'a str, prefix: Option<&str>) -> Option<&'a str> {
+    let relative = path.strip_prefix('/').unwrap_or(path);
+    match prefix? {
+        "" => Some(relative),
+        prefix if relative == prefix => Some(""),
+        prefix => relative.strip_prefix(prefix)?.strip_prefix('/'),
+    }
+}
+
+pub(super) fn history_path_key(path: &str) -> &str {
+    let path = path.trim_start_matches('/');
+    if path.is_empty() { "." } else { path }
+}
+
+fn svn_zip_entries<'a>(
+    revisions: impl IntoIterator<Item = &'a Revision>,
+    prefix: Option<&str>,
+) -> anyhow::Result<Vec<(String, Option<(String, u64)>)>> {
+    let mut files = BTreeMap::new();
+    let mut directories = BTreeMap::new();
+    let mut deleted_directories = BTreeMap::new();
+    for revision in revisions {
+        for path in &revision.paths {
+            let key = path.path.as_str();
+            if path.kind == "dir" {
+                if matches!(path.action.as_str(), "A" | "R" | "D") {
+                    directories
+                        .entry(key)
+                        .or_insert((revision.revision, path.action.as_str()));
+                }
+                if path.action == "D" {
+                    deleted_directories.entry(key).or_insert(revision.revision);
+                }
+            } else if matches!(path.action.as_str(), "A" | "M" | "R" | "D") {
+                files
+                    .entry(key)
+                    .and_modify(|(_, _, oldest)| *oldest = path.action.as_str())
+                    .or_insert((
+                        revision.revision,
+                        path.action.as_str(),
+                        path.action.as_str(),
+                    ));
+            }
+        }
+    }
+    let mut entries = Vec::new();
+    let mut restored_directories = BTreeMap::new();
+    let parents = |path: &'a str| {
+        path.match_indices('/')
+            .filter(|(index, _)| *index > 0)
+            .map(|(index, _)| &path[..index])
+    };
+    for (path, (revision, newest, oldest)) in files {
+        let deleted = newest == "D"
+            || parents(path).any(|parent| {
+                deleted_directories
+                    .get(parent)
+                    .is_some_and(|&deleted_at| deleted_at > revision)
+            });
+        if deleted && oldest == "A" {
+            continue;
+        }
+        if !deleted {
+            for ancestor in parents(path).chain(std::iter::once(path)) {
+                restored_directories
+                    .entry(ancestor)
+                    .and_modify(|latest: &mut u64| *latest = (*latest).max(revision))
+                    .or_insert(revision);
+            }
+        }
+        entries.push((
+            svn_export_path(path, prefix)?,
+            (!deleted).then(|| (path.to_owned(), revision)),
+        ));
+    }
+    for (&path, &(revision, action)) in &directories {
+        if action != "D" {
+            for ancestor in parents(path) {
+                restored_directories
+                    .entry(ancestor)
+                    .and_modify(|latest| *latest = (*latest).max(revision))
+                    .or_insert(revision);
+            }
+        }
+    }
+    for (path, (revision, action)) in directories {
+        if action == "D"
+            && restored_directories
+                .get(path)
+                .is_none_or(|&restored| restored < revision)
+        {
+            entries.push((format!("{}/", svn_export_path(path, prefix)?), None));
+        }
+    }
+    Ok(entries)
 }
 
 type HistoryTask = Task<Result<Page, rpc::Error>>;
@@ -308,6 +455,315 @@ impl Requests {
 mod tests {
     use super::*;
 
+    #[test]
+    fn history_display_paths_only_strip_the_working_copy_prefix() {
+        let repo = "https://example.org/svn/repo";
+        let prefix = svn_export_prefix("https://example.org/svn/repo/ghhy/api", repo);
+        let shown = |path| display_history_path(path, prefix.as_deref());
+        assert_eq!(
+            shown("/ghhy/api/app/enum/MessageTemplateEnum.php"),
+            "app/enum/MessageTemplateEnum.php"
+        );
+        assert_eq!(shown("/ghhy/api"), ".");
+        assert_eq!(
+            shown("/ghhy/admin_code/app/index.php"),
+            "/ghhy/admin_code/app/index.php"
+        );
+        assert_eq!(
+            shown("/ghhy/api_backup/app/index.php"),
+            "/ghhy/api_backup/app/index.php"
+        );
+        assert_eq!(shown("/"), "/");
+        let repo_checkout = svn_export_prefix(repo, repo);
+        assert_eq!(
+            display_history_path("/app/index.php", repo_checkout.as_deref()),
+            "app/index.php"
+        );
+        assert_eq!(display_history_path("/", repo_checkout.as_deref()), ".");
+        assert_eq!(
+            display_history_path("/app/index.php", None),
+            "/app/index.php"
+        );
+    }
+
+    #[gpui::test]
+    async fn svn_history_tree_and_search_use_display_paths(cx: &mut gpui::TestAppContext) {
+        let app_state = cx.update(workspace::AppState::test);
+        let project = project::Project::test(app_state.fs.clone(), [], cx).await;
+        let (_, cx) = cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let log = cx.new_window_entity(|window, cx| {
+            LogView::new(
+                WeakEntity::new_invalid(),
+                PathBuf::new(),
+                ".".into(),
+                "test".into(),
+                window,
+                cx,
+            )
+        });
+        let changes = [
+            ("/ghhy/api", "dir"),
+            ("/ghhy/api/app/enum/MessageTemplateEnum.php", "file"),
+            ("/ghhy/admin_code/app/index.php", "file"),
+            ("/app/enum/MessageTemplateEnum.php", "file"),
+        ]
+        .map(|(path, kind)| ChangedPath {
+            path: path.into(),
+            kind: kind.into(),
+            action: "M".into(),
+        });
+        log.update(cx, |log, _| {
+            let prefix = Some("ghhy/api");
+            let directory = |path: &str, repository_path: &str, depth| LogTreeRow::Directory {
+                path: path.to_owned(),
+                repository_path: repository_path.to_owned(),
+                depth,
+            };
+            assert_eq!(
+                log.path_tree(changes.iter(), prefix, &ChangedFilesQuery::default()),
+                [
+                    directory("/app", "/app", 0),
+                    directory("/app/enum", "/app/enum", 1),
+                    LogTreeRow::File { index: 3, depth: 2 },
+                    directory("/ghhy", "/ghhy", 0),
+                    directory("/ghhy/admin_code", "/ghhy/admin_code", 1),
+                    directory("/ghhy/admin_code/app", "/ghhy/admin_code/app", 2),
+                    LogTreeRow::File { index: 2, depth: 3 },
+                    directory("app", "/ghhy/api/app", 0),
+                    directory("app/enum", "/ghhy/api/app/enum", 1),
+                    LogTreeRow::File { index: 1, depth: 2 },
+                    LogTreeRow::File { index: 0, depth: 0 },
+                ]
+            );
+            log.collapsed_paths.insert("/ghhy/api/app".into());
+            let query = ChangedFilesQuery::from_text("app/enum/Message");
+            let rows = log.path_tree(changes.iter(), prefix, &query);
+            assert!(rows.contains(&LogTreeRow::File { index: 1, depth: 2 }));
+            assert!(!rows.contains(&LogTreeRow::File { index: 2, depth: 3 }));
+            let shown = changes[1].display_path(prefix);
+            let name = "MessageTemplateEnum.php";
+            assert_eq!(
+                query
+                    .label(name.into(), shown, shown.len() - name.len())
+                    .highlight_indices(),
+                &[0, 1, 2, 3, 4, 5, 6]
+            );
+            let hidden_prefix = ChangedFilesQuery::from_text("ghhy/api");
+            assert!(
+                log.path_tree(changes.iter(), prefix, &hidden_prefix)
+                    .is_empty()
+            );
+            assert_eq!(
+                changes[1].path,
+                "/ghhy/api/app/enum/MessageTemplateEnum.php"
+            );
+        });
+    }
+
+    #[test]
+    fn svn_zip_paths_strip_an_encoded_working_copy_prefix_on_segment_boundaries() {
+        let repository = "https://example.org/svn/repo/";
+        let prefix = svn_export_prefix(
+            "https://example.org/svn/repo/tjhy/%E6%B5%8B%E8%AF%95/",
+            repository,
+        );
+        assert_eq!(prefix.as_deref(), Some("tjhy/测试"));
+        let applicable = |path| svn_export_path(path, prefix.as_deref());
+        assert_eq!(
+            applicable("/tjhy/测试/application/Order.php").unwrap(),
+            "application/Order.php"
+        );
+        assert_eq!(
+            applicable("/tjhy/测试2/application/Order.php").unwrap(),
+            "tjhy/测试2/application/Order.php"
+        );
+        assert_eq!(
+            applicable("/external/asset.bin").unwrap(),
+            "external/asset.bin"
+        );
+        assert!(applicable("/tjhy/测试/../asset.bin").is_err());
+        assert!(applicable("//absolute").is_err());
+        assert!(applicable("/unsafe\\asset.bin").is_err());
+        assert!(svn_export_prefix("https://example.org/svn/repository/tjhy", repository).is_none());
+        assert!(svn_export_prefix("https://other.org/svn/repo/tjhy", repository).is_none());
+        assert_eq!(
+            svn_export_path("/application/Order.php", None).unwrap(),
+            "application/Order.php"
+        );
+    }
+
+    #[gpui::test]
+    async fn svn_zip_uses_per_file_revisions_and_skips_final_deletions(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let revision = |revision, paths: &[(&str, &str, &str)]| Revision {
+            revision,
+            author: String::new(),
+            date: String::new(),
+            message: String::new(),
+            paths: paths
+                .iter()
+                .map(|&(path, action, kind)| ChangedPath {
+                    path: path.into(),
+                    action: action.into(),
+                    kind: kind.into(),
+                })
+                .collect(),
+        };
+        let latest = revision(
+            16216,
+            &[
+                ("/tjhy/application/Order.php", "M", "file"),
+                ("/tjhy/obsolete.php", "D", "file"),
+                ("/tjhy/cache", "D", "dir"),
+                ("/tjhy/recreated", "R", "dir"),
+                ("/tjhy/rebuilt", "A", "dir"),
+            ],
+        );
+        let middle = revision(
+            16215,
+            &[
+                ("/tjhy/recreated", "D", "dir"),
+                ("/tjhy/rebuilt", "D", "dir"),
+            ],
+        );
+        let oldest = revision(
+            16214,
+            &[
+                ("/tjhy/application/Order.php", "A", "file"),
+                ("/tjhy/assets/image.png", "A", "file"),
+                ("/tjhy/cache/stale.php", "M", "file"),
+                ("/tjhy/cache/temporary.php", "A", "file"),
+                ("/tjhy/obsolete.php", "A", "file"),
+            ],
+        );
+        let directory = tempfile::tempdir().unwrap();
+        for (selected, files, deleted) in [
+            (
+                vec![&latest],
+                vec!["application/Order.php"],
+                vec!["cache/", "obsolete.php"],
+            ),
+            (
+                vec![&latest, &middle, &oldest],
+                vec!["application/Order.php", "assets/image.png"],
+                vec!["cache/", "cache/stale.php"],
+            ),
+        ] {
+            let entries = svn_zip_entries(selected, Some("tjhy")).unwrap();
+            assert!(
+                entries
+                    .iter()
+                    .filter(|(_, source)| source.is_none())
+                    .map(|(path, _)| path.as_str())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .eq(deleted)
+            );
+            let destination = directory.path().join("selected.zip");
+            let count = ExportPlan::new(entries)
+                .unwrap()
+                .write_zip(
+                    destination.clone(),
+                    &cx.executor(),
+                    async |(path, revision)| {
+                        Ok(match (path.as_str(), revision) {
+                            ("/tjhy/application/Order.php", 16216) => b"<?php\r\nlatest\n".to_vec(),
+                            ("/tjhy/assets/image.png", 16214) => vec![0, 0xff, b'\r', b'\n', 0x80],
+                            _ => panic!("unexpected snapshot {path} at r{revision}"),
+                        })
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(count, files.len());
+            let zip = async_zip::base::read::mem::ZipFileReader::new(
+                smol::fs::read(destination).await.unwrap(),
+            )
+            .await
+            .unwrap();
+            assert!(
+                zip.file()
+                    .entries()
+                    .iter()
+                    .map(|entry| entry.filename().as_str().unwrap())
+                    .eq(files)
+            );
+            for index in 0..count {
+                let mut entry = zip.reader_with_entry(index).await.unwrap();
+                let mut bytes = Vec::new();
+                entry.read_to_end_checked(&mut bytes).await.unwrap();
+                let expected: &[u8] = if index == 0 {
+                    b"<?php\r\nlatest\n"
+                } else {
+                    &[0, 0xff, b'\r', b'\n', 0x80]
+                };
+                assert_eq!(bytes, expected);
+            }
+        }
+    }
+
+    #[gpui::test]
+    async fn svn_zip_blocks_duplicate_export_and_recovers_after_cancel_or_failure(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let app_state = cx.update(workspace::AppState::test);
+        let project = project::Project::test(app_state.fs.clone(), [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let panel = workspace.update_in(cx, |_, window, cx| {
+            let workspace = cx.weak_entity();
+            cx.new(|cx| SvnPanel::new(workspace, project, None, window, cx))
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let log = cx.new_window_entity(|window, cx| {
+            let mut log = LogView::new(
+                panel.downgrade(),
+                dir.path().to_owned(),
+                ".".into(),
+                "test".into(),
+                window,
+                cx,
+            );
+            log.history.entries = vec![Revision {
+                revision: 12,
+                author: String::new(),
+                date: String::new(),
+                message: String::new(),
+                paths: vec![ChangedPath {
+                    path: "/test.php".into(),
+                    kind: "file".into(),
+                    action: "M".into(),
+                }],
+            }];
+            log.history.selected = Some(12);
+            log
+        });
+        log.update_in(cx, |log, window, cx| {
+            log.export_zip(window, cx);
+            assert!(log.zip_export_task.is_some());
+            log.export_zip(window, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_new_path_selection(|_| None);
+        cx.condition(&log, |log, _| log.zip_export_task.is_none())
+            .await;
+        assert!(!cx.did_prompt_for_new_path());
+        assert!(!cx.has_pending_prompt());
+
+        log.update_in(cx, |log, window, cx| log.export_zip(window, cx));
+        cx.run_until_parked();
+        let destination = dir.path().join("failed.zip");
+        cx.simulate_new_path_selection(|_| Some(destination.clone()));
+        cx.condition(&log, |log, _| log.zip_export_task.is_none())
+            .await;
+        assert!(cx.has_pending_prompt());
+        assert!(!destination.exists());
+        cx.simulate_prompt_answer("OK");
+    }
+
     #[gpui::test]
     async fn svn_log_range_combines_changes_to_the_same_file(cx: &mut gpui::TestAppContext) {
         let app_state = cx.update(workspace::AppState::test);
@@ -376,7 +832,11 @@ mod tests {
             assert_eq!(log.commit_range_files.len(), 1);
             assert_eq!(log.commit_range_files[0].revisions, [12, 5]);
             let tree = |log: &LogView, query: &ChangedFilesQuery| {
-                log.path_tree(log.commit_range_files.iter().map(|file| &file.path), query)
+                log.path_tree(
+                    log.commit_range_files.iter().map(|file| &file.path),
+                    Some(""),
+                    query,
+                )
             };
             let empty_query = ChangedFilesQuery::default();
             assert!(matches!(
@@ -390,7 +850,8 @@ mod tests {
             assert_eq!(
                 tree(log, &empty_query),
                 [LogTreeRow::Directory {
-                    path: "/project".into(),
+                    path: "project".into(),
+                    repository_path: "/project".into(),
                     depth: 0
                 }]
             );
@@ -1344,6 +1805,11 @@ impl SvnPanel {
         });
     }
 
+    pub(super) fn history_path_prefix(&self, root: &Path) -> Option<String> {
+        let copy = &self.repos.iter().find(|repo| repo.copy.root == root)?.copy;
+        svn_export_prefix(&copy.url, &copy.repository_url)
+    }
+
     fn open_revision(
         &mut self,
         root: PathBuf,
@@ -1355,15 +1821,10 @@ impl SvnPanel {
         if !self.enabled || self.busy || self.client.is_none() {
             return;
         }
-        let target = target.map(|path| path.trim_start_matches('/').to_owned());
-        if let Some(complete) = preview::reveal_revision(
-            &self.workspace,
-            &root,
-            revision,
-            target.as_deref(),
-            window,
-            cx,
-        ) {
+        let target_key = target.as_deref().map(history_path_key);
+        if let Some(complete) =
+            preview::reveal_revision(&self.workspace, &root, revision, target_key, window, cx)
+        {
             if !matches!(
                 &self.preview_request,
                 Some(PreviewRequest::Revision { root: pending_root, revision: pending_revision, focused: false, .. })
@@ -1392,7 +1853,7 @@ impl SvnPanel {
                 *background = false;
                 return;
             }
-            if *focused && *pending_target == target {
+            if *focused && pending_target.as_deref() == target_key {
                 return;
             }
         }
@@ -1890,6 +2351,10 @@ impl SvnPanel {
                 return gpui::Empty.into_any_element();
             };
             let action = &changed.action;
+            let prefix = self
+                .repo()
+                .and_then(|repo| svn_export_prefix(&repo.copy.url, &repo.copy.repository_url));
+            let display_path = display_history_path(&changed.path, prefix.as_deref());
             let diffable =
                 changed.kind != "dir" && matches!(action.as_str(), "A" | "D" | "M" | "R");
             return h_flex()
@@ -1911,7 +2376,6 @@ impl SvnPanel {
                     element
                         .cursor_pointer()
                         .hover(move |row| row.bg(hover))
-                        .tooltip(Tooltip::text(changed.path.clone()))
                         .on_click(cx.listener(move |panel, _, window, cx| {
                             panel
                                 .history_search
@@ -1922,6 +2386,7 @@ impl SvnPanel {
                             panel.activate_history_row(row, window, cx);
                         }))
                 })
+                .tooltip(Tooltip::text(changed.path.clone()))
                 .child(if changed.kind == "dir" {
                     Icon::new(IconName::Folder)
                         .size(IconSize::Small)
@@ -1929,7 +2394,7 @@ impl SvnPanel {
                 } else {
                     panel_ui::status_icon(action)
                 })
-                .child(panel_ui::path_label(&changed.path, action == "D"))
+                .child(panel_ui::path_label(display_path, action == "D"))
                 .into_any_element();
         }
         let first = entry_index == 0;
@@ -2112,6 +2577,7 @@ struct LogView {
     history: History,
     commit_selection: CommitLogSelection<u64>,
     commit_range_files: Vec<CommitRangeFile>,
+    zip_export_task: Option<Task<()>>,
     search: Entity<Editor>,
     query: String,
     matches: Vec<usize>,
@@ -2152,7 +2618,7 @@ impl LogView {
             let query = search.read(cx).text(cx).trim().to_owned();
             if this.query != query {
                 this.query = query;
-                this.update_matches();
+                this.update_matches(cx);
                 cx.notify();
             }
         });
@@ -2182,6 +2648,7 @@ impl LogView {
             history: History::default(),
             commit_selection: CommitLogSelection::default(),
             commit_range_files: Vec::new(),
+            zip_export_task: None,
             search,
             query: String::new(),
             matches: Vec::new(),
@@ -2251,7 +2718,7 @@ impl LogView {
                                 this.cancel_stats();
                             }
                         }
-                        this.update_matches();
+                        this.update_matches(cx);
                     }
                     Err(error) if error.kind == "cancelled" => {}
                     Err(error) => this.error = Some(error.message),
@@ -2263,7 +2730,7 @@ impl LogView {
         cx.notify();
     }
 
-    fn update_matches(&mut self) {
+    fn update_matches(&mut self, cx: &App) {
         self.matches.clear();
         if self.query.is_empty() {
             return;
@@ -2280,6 +2747,7 @@ impl LogView {
                 text.to_lowercase().contains(&query)
             }
         };
+        let prefix = self.path_prefix(cx);
         self.matches
             .extend(
                 self.history
@@ -2290,7 +2758,10 @@ impl LogView {
                         (contains(&format!("r{}", entry.revision))
                             || contains(&entry.message)
                             || contains(&entry.author)
-                            || entry.paths.iter().any(|path| contains(&path.path)))
+                            || entry
+                                .paths
+                                .iter()
+                                .any(|path| contains(path.display_path(prefix.as_deref()))))
                         .then_some(index)
                     }),
             );
@@ -2650,6 +3121,126 @@ impl LogView {
             }))
     }
 
+    fn zip_export_button(&self, cx: &Context<Self>) -> IconButton {
+        commit_export::button(
+            false,
+            self.zip_export_task.is_some(),
+            cx.listener(|log, _, window, cx| log.export_zip(window, cx)),
+        )
+    }
+
+    fn export_zip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.zip_export_task.is_some() {
+            return;
+        }
+        let selected = self.selected_rows();
+        let selected = selected
+            .iter()
+            .filter_map(|index| self.history.entries.get(index))
+            .collect::<Vec<_>>();
+        let (Some(newest), Some(oldest)) = (selected.first(), selected.last()) else {
+            return;
+        };
+        let revision_name = if oldest.revision == newest.revision {
+            format!("r{}", newest.revision)
+        } else {
+            format!("r{}-r{}", oldest.revision, newest.revision)
+        };
+        let Ok((copy, workspace)) = self.panel.read_with(cx, |panel, _| {
+            let copy = panel
+                .repos
+                .iter()
+                .find(|repo| repo.copy.root == self.root)
+                .map(|repo| repo.copy.clone());
+            (copy, panel.workspace.clone())
+        }) else {
+            return;
+        };
+        let prefix = copy
+            .as_ref()
+            .and_then(|copy| svn_export_prefix(&copy.url, &copy.repository_url));
+        let plan = svn_zip_entries(selected, prefix.as_deref()).and_then(ExportPlan::new);
+        let root = self.root.clone();
+        let filename = commit_export::filename(
+            root.file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default(),
+            &revision_name,
+        );
+        let panel = self.panel.clone();
+        let export = commit_export::start(
+            plan,
+            root,
+            filename,
+            workspace,
+            window,
+            cx,
+            async move |(path, revision), cx| {
+                let copy = copy.as_ref().ok_or_else(|| {
+                    anyhow::anyhow!("{}", t!("The SVN working copy is unavailable."))
+                })?;
+                Self::read_zip_snapshot(&panel, copy, path, revision, cx).await
+            },
+        );
+        self.zip_export_task = Some(cx.spawn(async move |this, cx| {
+            export.await;
+            this.update(cx, |this, cx| {
+                this.zip_export_task = None;
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    async fn read_zip_snapshot(
+        panel: &WeakEntity<SvnPanel>,
+        copy: &Copy,
+        path: String,
+        revision: u64,
+        cx: &mut gpui::AsyncWindowContext,
+    ) -> anyhow::Result<Vec<u8>> {
+        let params = json!({
+            "root": copy.root,
+            "expected_url": copy.url,
+            "operation": "revision_file_bytes",
+            "path": path,
+            "revision": revision,
+        });
+        let connection = panel
+            .update(cx, |panel, cx| panel.connection(cx))?
+            .ok_or_else(|| anyhow::anyhow!("{}", t!("The SVN provider connection was closed.")))?;
+        let client = connection
+            .await
+            .map_err(|error| anyhow::anyhow!(error.message))?;
+        let result = authentication::request(
+            &client,
+            client.next_id(),
+            "read",
+            params,
+            panel,
+            |panel, _| {
+                panel
+                    .repos
+                    .iter()
+                    .any(|repo| repo.copy.root == copy.root && repo.copy.url == copy.url)
+            },
+            cx,
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!(error.message))?;
+        cx.background_spawn(async move {
+            if let Some(warning) = result["warning"].as_str() {
+                log::warn!("SVN export: {warning}");
+            }
+            let encoded = result["content"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("{}", t!("Invalid SVN provider reply.")))?;
+            Ok(base64::engine::general_purpose::STANDARD.decode(encoded)?)
+        })
+        .await
+    }
+
     fn commit_range_details(
         &self,
         count: usize,
@@ -2657,13 +3248,20 @@ impl LogView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let query = self.changed_files_search.read(cx).query(cx);
+        let prefix = self.path_prefix(cx);
         let paths = self.commit_range_files.iter().map(|file| &file.path);
         let matching_files = paths
             .clone()
             .enumerate()
-            .filter_map(|(index, file)| query.matches(&file.path).then_some(index))
+            .filter_map(|(index, file)| {
+                query
+                    .matches(file.display_path(prefix.as_deref()))
+                    .then_some(index)
+            })
             .collect::<Vec<_>>();
-        let tree = self.tree_view.then(|| self.path_tree(paths, &query));
+        let tree = self
+            .tree_view
+            .then(|| self.path_tree(paths, prefix.as_deref(), &query));
         let count_rows = tree.as_ref().map_or(matching_files.len(), Vec::len);
         let no_matches =
             !query.is_empty() && matching_files.is_empty() && !self.commit_range_files.is_empty();
@@ -2677,6 +3275,7 @@ impl LogView {
                 Some(self.commit_range_files.len()),
                 ChangedFilesSearch::button(&self.changed_files_search),
                 self.file_view_toggle(cx),
+                self.zip_export_button(cx),
                 cx.listener(|this, _, _, cx| {
                     this.close_details(cx);
                 }),
@@ -2705,6 +3304,7 @@ impl LogView {
                                     rows,
                                     tree.as_deref(),
                                     &matching_files,
+                                    prefix.as_deref(),
                                     &query,
                                     cx,
                                 )
@@ -2723,14 +3323,19 @@ impl LogView {
         rows: Range<usize>,
         tree: Option<&[LogTreeRow]>,
         matching_files: &[usize],
+        prefix: Option<&str>,
         query: &ChangedFilesQuery,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         rows.filter_map(|index| {
             let (file_index, depth) = if let Some(tree) = tree {
                 match tree.get(index)? {
-                    LogTreeRow::Directory { path, depth } => {
-                        return Some(self.directory_row(path, *depth, query, cx));
+                    LogTreeRow::Directory {
+                        path,
+                        repository_path,
+                        depth,
+                    } => {
+                        return Some(self.directory_row(path, repository_path, *depth, query, cx));
                     }
                     LogTreeRow::File { index, depth } => (*index, *depth),
                 }
@@ -2739,14 +3344,24 @@ impl LogView {
             };
             let flat = tree.is_none();
             let file = self.commit_range_files.get(file_index)?;
+            let display_path = file.path.display_path(prefix);
             if let [revision] = file.revisions.as_slice() {
-                return Some(self.changed_path_row(&file.path, depth, flat, *revision, query, cx));
+                return Some(self.changed_path_row(
+                    &file.path,
+                    display_path,
+                    depth,
+                    flat,
+                    *revision,
+                    query,
+                    cx,
+                ));
             }
             let panel = self.panel.clone();
             let root = self.root.clone();
             let row = Self::changed_path_item(
                 ("svn-range-file", index).into(),
                 &file.path,
+                display_path,
                 depth,
                 flat,
                 query,
@@ -2764,6 +3379,7 @@ impl LogView {
                 }
             });
             let file = file.clone();
+            let copy_path = display_path.to_owned();
             Some(
                 right_click_menu(("svn-range-file-menu", index))
                     .menu(move |window, cx| {
@@ -2787,7 +3403,12 @@ impl LogView {
                                             .log_err();
                                     });
                             }
-                            menu
+                            let copy_path = copy_path.clone();
+                            menu.separator().entry(t!("Copy Path"), None, move |_, cx| {
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                    copy_path.clone(),
+                                ));
+                            })
                         })
                     })
                     .trigger(move |_, _, _| row)
@@ -2904,7 +3525,8 @@ impl LogView {
                             )
                             .child(ui::Divider::vertical())
                             .child(ChangedFilesSearch::button(&self.changed_files_search))
-                            .child(self.file_view_toggle(cx)),
+                            .child(self.file_view_toggle(cx))
+                            .child(self.zip_export_button(cx)),
                     )
                     .when_some(self.cached_stats(revision).flatten(), |row, stats| {
                         row.child(ui::DiffStat::new(
@@ -2977,35 +3599,54 @@ impl LogView {
             .into_any_element()
     }
 
+    fn path_prefix(&self, cx: &App) -> Option<String> {
+        self.panel
+            .read_with(cx, |panel, _| panel.history_path_prefix(&self.root))
+            .ok()
+            .flatten()
+    }
+
     fn changed_paths(
         &self,
         entry: &Revision,
         query: &ChangedFilesQuery,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
+        let prefix = self.path_prefix(cx);
+        let prefix = prefix.as_deref();
         if self.tree_view {
-            self.path_tree(entry.paths.iter(), query)
+            self.path_tree(entry.paths.iter(), prefix, query)
                 .into_iter()
                 .filter_map(|row| match row {
-                    LogTreeRow::Directory { path, depth } => {
-                        Some(self.directory_row(&path, depth, query, cx))
-                    }
-                    LogTreeRow::File { index, depth } => Some(self.changed_path_row(
-                        entry.paths.get(index)?,
+                    LogTreeRow::Directory {
+                        path,
+                        repository_path,
                         depth,
-                        false,
-                        entry.revision,
-                        query,
-                        cx,
-                    )),
+                    } => Some(self.directory_row(&path, &repository_path, depth, query, cx)),
+                    LogTreeRow::File { index, depth } => {
+                        let change = entry.paths.get(index)?;
+                        Some(self.changed_path_row(
+                            change,
+                            change.display_path(prefix),
+                            depth,
+                            false,
+                            entry.revision,
+                            query,
+                            cx,
+                        ))
+                    }
                 })
                 .collect()
         } else {
             entry
                 .paths
                 .iter()
-                .filter(|path| query.is_empty() || path.kind != "dir" && query.matches(&path.path))
-                .map(|path| self.changed_path_row(path, 0, true, entry.revision, query, cx))
+                .filter_map(|change| {
+                    let path = change.display_path(prefix);
+                    (query.is_empty() || query.matches(path)).then(|| {
+                        self.changed_path_row(change, path, 0, true, entry.revision, query, cx)
+                    })
+                })
                 .collect()
         }
     }
@@ -3013,12 +3654,14 @@ impl LogView {
     fn path_tree<'a>(
         &self,
         paths: impl Iterator<Item = &'a ChangedPath>,
+        prefix: Option<&str>,
         query: &ChangedFilesQuery,
     ) -> Vec<LogTreeRow> {
         let mut tree = LogDirectory::default();
         for (index, path) in paths.enumerate() {
-            if query.is_empty() || path.kind != "dir" && query.matches(&path.path) {
-                tree.insert(path, index);
+            let display_path = path.display_path(prefix);
+            if query.matches(display_path) {
+                tree.insert(path, display_path, index);
             }
         }
         let mut rows = Vec::new();
@@ -3035,15 +3678,20 @@ impl LogView {
     fn directory_row(
         &self,
         path: &str,
+        repository_path: &str,
         depth: usize,
         query: &ChangedFilesQuery,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let expanded = !query.is_empty() || !self.collapsed_paths.contains(path);
-        let name = path.rsplit('/').next().unwrap_or(path);
+        let expanded = !query.is_empty() || !self.collapsed_paths.contains(repository_path);
+        let name = if path.starts_with('/') && depth == 0 {
+            path
+        } else {
+            path.rsplit('/').next().unwrap_or(path)
+        };
         let label = query.label(name.to_owned().into(), path, path.len() - name.len());
-        let path = path.to_owned();
-        ui::ListItem::new(format!("svn-log-directory-{path}"))
+        let repository_path = repository_path.to_owned();
+        let row = ui::ListItem::new(format!("svn-log-directory-{repository_path}"))
             .spacing(ui::ListItemSpacing::Sparse)
             .indent_level(depth)
             .indent_step_size(px(20.))
@@ -3057,8 +3705,9 @@ impl LogView {
                 .color(Color::Muted),
             )
             .child(label.color(Color::Muted).truncate())
-            .tooltip(Tooltip::text(path.clone()))
+            .tooltip(Tooltip::text(repository_path.clone()))
             .when(query.is_empty(), |row| {
+                let path = repository_path.clone();
                 row.on_click(cx.listener(move |this, _, _, cx| {
                     if expanded {
                         this.collapsed_paths.insert(path.clone());
@@ -3067,13 +3716,25 @@ impl LogView {
                     }
                     cx.notify();
                 }))
+            });
+        let copy_path = path.to_owned();
+        right_click_menu(format!("svn-log-directory-menu-{repository_path}"))
+            .menu(move |window, cx| {
+                let copy_path = copy_path.clone();
+                ContextMenu::build(window, cx, |menu, _, _| {
+                    menu.entry(t!("Copy Path"), None, move |_, cx| {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_path.clone()));
+                    })
+                })
             })
+            .trigger(move |_, _, _| row)
             .into_any_element()
     }
 
     fn changed_path_row(
         &self,
         change: &ChangedPath,
+        display_path: &str,
         depth: usize,
         flat: bool,
         revision: u64,
@@ -3086,6 +3747,7 @@ impl LogView {
         let row = Self::changed_path_item(
             format!("svn-log-change-{revision}-{path}").into(),
             change,
+            display_path,
             depth,
             flat,
             query,
@@ -3097,9 +3759,10 @@ impl LogView {
             }))
         });
         let log = cx.weak_entity();
+        let copy_path = display_path.to_owned();
         right_click_menu(format!("svn-log-change-menu-{revision}-{path}"))
             .menu(move |window, cx| {
-                let copy_path = path.clone();
+                let copy_path = copy_path.clone();
                 let path = path.clone();
                 let log = log.clone();
                 ContextMenu::build(window, cx, |menu, _, _| {
@@ -3123,11 +3786,17 @@ impl LogView {
     fn changed_path_item(
         id: gpui::ElementId,
         change: &ChangedPath,
+        display_path: &str,
         depth: usize,
         flat: bool,
         query: &ChangedFilesQuery,
     ) -> ui::ListItem {
-        let (parent, name) = change.path.rsplit_once('/').unwrap_or(("", &change.path));
+        let (parent, name) = match display_path.rsplit_once('/') {
+            Some(("", "")) => ("", display_path),
+            Some(("", name)) => ("/", name),
+            Some(parts) => parts,
+            None => ("", display_path),
+        };
         ui::ListItem::new(id)
             .spacing(ui::ListItemSpacing::Sparse)
             .indent_level(depth)
@@ -3148,8 +3817,8 @@ impl LogView {
                         query
                             .label(
                                 name.to_owned().into(),
-                                &change.path,
-                                change.path.len() - name.len(),
+                                display_path,
+                                display_path.len() - name.len(),
                             )
                             .truncate()
                             .when(change.action == "D", |label| label.strikethrough()),
@@ -3157,7 +3826,7 @@ impl LogView {
                     .when(flat && !parent.is_empty(), |row| {
                         row.child(
                             query
-                                .label(parent.to_owned().into(), &change.path, 0)
+                                .label(parent.to_owned().into(), display_path, 0)
                                 .color(Color::Muted)
                                 .truncate_middle(),
                         )
@@ -3202,7 +3871,7 @@ impl LogView {
                             .tooltip(Tooltip::text(t!("Match Case Sensitivity")))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.case_sensitive = !this.case_sensitive;
-                                this.update_matches();
+                                this.update_matches(cx);
                                 this.search.focus_handle(cx).focus(window, cx);
                                 cx.notify();
                             })),
@@ -3319,31 +3988,50 @@ impl Drop for LogView {
 
 #[derive(Debug, PartialEq, Eq)]
 enum LogTreeRow {
-    Directory { path: String, depth: usize },
-    File { index: usize, depth: usize },
+    Directory {
+        path: String,
+        repository_path: String,
+        depth: usize,
+    },
+    File {
+        index: usize,
+        depth: usize,
+    },
 }
 
 #[derive(Default)]
 struct LogDirectory<'a> {
-    children: BTreeMap<&'a str, LogDirectory<'a>>,
-    files: BTreeMap<&'a str, usize>,
+    children: BTreeMap<(&'a str, &'a str), LogDirectory<'a>>,
+    files: BTreeMap<(&'a str, &'a str), usize>,
 }
 
 impl<'a> LogDirectory<'a> {
-    fn insert(&mut self, change: &'a ChangedPath, index: usize) {
-        let path = change.path.trim_matches('/');
-        let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
-        if name.is_empty() {
+    fn insert(&mut self, change: &'a ChangedPath, display_path: &'a str, index: usize) {
+        let path = display_path.trim_start_matches('/');
+        if path.is_empty() || path == "." {
+            self.files.insert((display_path, &change.path), index);
             return;
         }
         let mut node = self;
-        for part in parent.split('/').filter(|part| !part.is_empty()) {
-            node = node.children.entry(part).or_default();
-        }
-        if change.kind == "dir" {
-            node.children.entry(name).or_default();
-        } else {
-            node.files.insert(name, index);
+        let mut end = change.path.len() - path.len();
+        let mut parts = path.split('/').peekable();
+        while let Some(name) = parts.next() {
+            end += name.len();
+            if parts.peek().is_some() || change.kind == "dir" {
+                let repository_path = &change.path[..end];
+                let display_component = if display_path.starts_with('/') && end == name.len() + 1 {
+                    &change.path[..end]
+                } else {
+                    name
+                };
+                node = node
+                    .children
+                    .entry((display_component, repository_path))
+                    .or_default();
+            } else {
+                node.files.insert((name, &change.path), index);
+            }
+            end += 1;
         }
     }
 
@@ -3354,11 +4042,16 @@ impl<'a> LogDirectory<'a> {
         collapsed: &BTreeSet<String>,
         rows: &mut Vec<LogTreeRow>,
     ) {
-        for (name, directory) in &self.children {
-            let path = format!("{prefix}/{name}");
-            let expanded = !collapsed.contains(&path);
+        for (&(name, repository_path), directory) in &self.children {
+            let path = if prefix.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            let expanded = !collapsed.contains(repository_path);
             rows.push(LogTreeRow::Directory {
                 path: path.clone(),
+                repository_path: repository_path.to_owned(),
                 depth,
             });
             if expanded {

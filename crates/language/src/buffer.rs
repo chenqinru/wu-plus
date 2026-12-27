@@ -377,6 +377,11 @@ pub trait File: Send + Sync + Any {
     /// includes the name of the worktree's root folder).
     fn full_path(&self, cx: &App) -> PathBuf;
 
+    /// Overrides the path shown in an editor file header while retaining the underlying file path.
+    fn header_display_path(&self) -> Option<&str> {
+        None
+    }
+
     /// Returns the absolute path to this file in its backing file system.
     /// For remote files, this is an absolute path on the remote host.
     fn file_system_abs_path(&self, cx: &App) -> Option<PathBuf> {

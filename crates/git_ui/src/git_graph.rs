@@ -1,6 +1,7 @@
 pub use crate::commit_context_menu::{CopyCommitSha, CopyCommitTag, OpenCommitView};
 use crate::{
     commit_context_menu::{CommitContextMenuData, CommitContextMenuSource, commit_context_menu},
+    commit_export::{self, ExportPlan},
     commit_tooltip::CommitAvatar,
     commit_view::{CommitView, open_commit_range_file},
     git_status_icon,
@@ -40,6 +41,7 @@ use smallvec::{SmallVec, smallvec};
 use std::{
     cell::Cell,
     ops::Range,
+    path::PathBuf,
     rc::Rc,
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
@@ -2060,6 +2062,7 @@ pub fn commit_range_header(
     file_count: Option<usize>,
     search: IconButton,
     view_toggle: IconButton,
+    export: IconButton,
     close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     h_flex()
@@ -2091,6 +2094,7 @@ pub fn commit_range_header(
                 .gap_1()
                 .child(search)
                 .child(view_toggle)
+                .child(export)
                 .child(
                     IconButton::new("close-commit-range", IconName::Close)
                         .icon_size(IconSize::Small)
@@ -2115,6 +2119,7 @@ pub struct GitGraph {
     selected_entry_idx: Option<usize>,
     commit_selection: CommitLogSelection<usize>,
     commit_range_files: Vec<CommitRangeFile>,
+    zip_export_task: Option<Task<()>>,
     commit_range_error: Option<SharedString>,
     hovered_entry_idx: Option<usize>,
     graph_canvas_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -2376,6 +2381,7 @@ impl GitGraph {
             selected_entry_idx: None,
             commit_selection: CommitLogSelection::default(),
             commit_range_files: Vec::new(),
+            zip_export_task: None,
             commit_range_error: None,
             hovered_entry_idx: None,
             graph_canvas_bounds: Rc::new(Cell::new(None)),
@@ -3137,6 +3143,114 @@ impl GitGraph {
         }));
     }
 
+    fn zip_export_plan(
+        &self,
+        selected: &SelectedCommitRows,
+    ) -> anyhow::Result<ExportPlan<(RepoPath, Oid)>> {
+        if selected.count() > 1 {
+            ExportPlan::new(self.commit_range_files.iter().filter_map(|file| {
+                let latest = file.changes.first()?;
+                let path = &file.entry.repo_path;
+                let source =
+                    (latest.status != StatusCode::Deleted).then(|| (path.clone(), latest.sha));
+                Some((path.as_unix_str().to_owned(), source))
+            }))
+        } else {
+            let revision = selected
+                .iter()
+                .next()
+                .and_then(|row| self.graph_data.commits.get(row))
+                .map(|entry| entry.data.sha)
+                .ok_or_else(|| anyhow::anyhow!("missing selected commit"))?;
+            let diff = self
+                .selected_commit_diff
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("missing commit changes"))?;
+            ExportPlan::new(diff.files.iter().map(|file| {
+                let source = (ChangedFileEntry::commit_file_status(file) != StatusCode::Deleted)
+                    .then(|| (file.path.clone(), revision));
+                (file.path.as_unix_str().to_owned(), source)
+            }))
+        }
+    }
+
+    fn export_zip_button(&self, cx: &Context<Self>) -> IconButton {
+        let selected = self.selected_rows();
+        let unavailable = if selected.count() > 1 {
+            self._commit_diff_task.is_some() || self.commit_range_error.is_some()
+        } else {
+            self.selected_commit_diff
+                .as_ref()
+                .is_none_or(|diff| diff.is_shallow_boundary)
+        };
+        commit_export::button(
+            unavailable,
+            self.zip_export_task.is_some(),
+            cx.listener(|graph, _, window, cx| graph.export_zip(window, cx)),
+        )
+    }
+
+    fn export_zip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.zip_export_task.is_some() {
+            return;
+        }
+        let Some(repository) = self.get_repository(cx) else {
+            return;
+        };
+        let selected = self.selected_rows();
+        let mut revisions = selected
+            .iter()
+            .filter_map(|row| self.graph_data.commits.get(row).map(|entry| entry.data.sha));
+        let Some(first) = revisions.next() else {
+            return;
+        };
+        let revision_name = if let Some(last) = revisions.last() {
+            let (oldest, newest) = if self.log_order == LogOrder::ReverseChronological {
+                (first, last)
+            } else {
+                (last, first)
+            };
+            format!("{}-{}", oldest.display_short(), newest.display_short())
+        } else {
+            first.display_short().to_string()
+        };
+        let root = repository
+            .read(cx)
+            .snapshot()
+            .work_directory_abs_path
+            .to_path_buf();
+        let name = root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default();
+        let filename = commit_export::filename(name, &revision_name);
+        let directory = if root.is_dir() { root } else { PathBuf::new() };
+        let export = commit_export::start(
+            self.zip_export_plan(&selected),
+            directory,
+            filename,
+            self.workspace.clone(),
+            window,
+            cx,
+            async move |(path, revision), cx| {
+                repository
+                    .read_with(cx, |repository, cx| {
+                        repository.load_commit_file_bytes(path, revision, cx)
+                    })
+                    .await
+            },
+        );
+        self.zip_export_task = Some(cx.spawn(async move |this, cx| {
+            export.await;
+            this.update(cx, |this, cx| {
+                this.zip_export_task = None;
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
     fn load_selected_commit_message(
         &mut self,
         cx: &mut Context<'_, Self>,
@@ -3735,6 +3849,7 @@ impl GitGraph {
                     .then_some(self.commit_range_files.len()),
                 ChangedFilesSearch::button(&self.changed_files_search),
                 self.changed_files_view_toggle(cx),
+                self.export_zip_button(cx),
                 cx.listener(|this, _, window, cx| {
                     this.cancel(&Cancel, window, cx);
                 }),
@@ -4242,7 +4357,8 @@ impl GitGraph {
                                     )
                                     .child(Divider::vertical())
                                     .child(ChangedFilesSearch::button(&self.changed_files_search))
-                                    .child(view_toggle),
+                                    .child(view_toggle)
+                                    .child(self.export_zip_button(cx)),
                             )
                             .child(DiffStat::new(
                                 "commit-diff-stat",
@@ -5824,6 +5940,158 @@ mod tests {
         assert_eq!(combined_file_status(Added, Modified), Some(Added));
         assert_eq!(combined_file_status(Modified, Deleted), Some(Deleted));
         assert_eq!(combined_file_status(Deleted, Added), Some(Modified));
+    }
+
+    #[gpui::test]
+    async fn test_git_graph_exports_selected_commit_blobs_as_zip(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        init_test(cx);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let git = async |args: &[&str]| {
+            let output = smol::process::Command::new("git")
+                .current_dir(root)
+                .args(args)
+                .output()
+                .await
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "-q"]).await;
+        git(&["config", "user.name", "Author"]).await;
+        git(&["config", "user.email", "author@example.com"]).await;
+        git(&["config", "commit.gpgsign", "false"]).await;
+        git(&["config", "core.autocrlf", "false"]).await;
+        std::fs::write(root.join("obsolete.php"), b"old\n").unwrap();
+        git(&["add", "--all"]).await;
+        git(&["commit", "-qm", "Previously deployed"]).await;
+        std::fs::create_dir(root.join("assets")).unwrap();
+        std::fs::write(root.join("assets/font.bin"), [0, 0xff, 0x80]).unwrap();
+        std::fs::write(root.join("assets/image.bin"), [0, 1, 0xfe]).unwrap();
+        std::fs::write(root.join("temporary.php"), b"not deployed\n").unwrap();
+        git(&["add", "--all"]).await;
+        git(&["commit", "-qm", "Add files"]).await;
+        let older: Oid = git(&["rev-parse", "HEAD"]).await.parse().unwrap();
+        std::fs::write(root.join("assets/image.bin"), [0xff, b'\r', b'\n', 0]).unwrap();
+        git(&["rm", "--", "obsolete.php", "temporary.php"]).await;
+        git(&["add", "--all"]).await;
+        git(&["commit", "-qm", "Update image"]).await;
+        let newer: Oid = git(&["rev-parse", "HEAD"]).await.parse().unwrap();
+        std::fs::write(root.join("assets/image.bin"), b"uncommitted").unwrap();
+        std::fs::remove_file(root.join("assets/font.bin")).unwrap();
+
+        let project =
+            Project::test(Arc::new(fs::RealFs::new(None, cx.executor())), [root], cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        let repository =
+            project.read_with(cx, |project, cx| project.active_repository(cx).unwrap());
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let graph = cx.new_window_entity(|window, cx| {
+            GitGraph::new(
+                repository.read(cx).id,
+                project.read(cx).git_store().clone(),
+                workspace.downgrade(),
+                None,
+                window,
+                cx,
+            )
+        });
+        cx.condition(&graph, |graph, _| graph.graph_data.commits.len() == 3)
+            .await;
+        let rows = graph.read_with(cx, |graph, _| {
+            [newer, older].map(|sha| {
+                graph
+                    .graph_data
+                    .commits
+                    .iter()
+                    .position(|commit| commit.data.sha == sha)
+                    .unwrap()
+            })
+        });
+        let archives = tempfile::tempdir().unwrap();
+        for (multiple, expected_names, expected_deleted) in [
+            (
+                false,
+                vec!["assets/image.bin"],
+                vec!["obsolete.php", "temporary.php"],
+            ),
+            (
+                true,
+                vec!["assets/font.bin", "assets/image.bin"],
+                vec!["obsolete.php"],
+            ),
+        ] {
+            let task = graph.update(cx, |graph, cx| {
+                graph.select_entry(rows[0], ScrollStrategy::Nearest, cx);
+                if multiple {
+                    graph.select_entry_with_mode(
+                        rows[1],
+                        CommitLogSelectionMode::Toggle,
+                        ScrollStrategy::Nearest,
+                        cx,
+                    );
+                }
+                graph._commit_diff_task.take().unwrap()
+            });
+            task.await;
+            let plan = graph
+                .read_with(cx, |graph, _| graph.zip_export_plan(&graph.selected_rows()))
+                .unwrap();
+            assert_eq!(plan.deleted_paths(), expected_deleted);
+            let archive = archives.path().join("selected.zip");
+            if !multiple {
+                graph.update_in(cx, |graph, window, cx| {
+                    graph.export_zip(window, cx);
+                    assert!(graph.zip_export_task.is_some());
+                    graph.export_zip(window, cx);
+                });
+                cx.run_until_parked();
+                cx.simulate_new_path_selection(|_| None);
+                cx.condition(&graph, |graph, _| graph.zip_export_task.is_none())
+                    .await;
+                assert!(!cx.did_prompt_for_new_path());
+                assert!(!archive.exists());
+            }
+            graph.update_in(cx, |graph, window, cx| graph.export_zip(window, cx));
+            cx.run_until_parked();
+            cx.simulate_new_path_selection(|_| Some(archive.clone()));
+            cx.condition(&graph, |graph, _| graph.zip_export_task.is_none())
+                .await;
+            let zip = async_zip::base::read::mem::ZipFileReader::new(
+                smol::fs::read(archive).await.unwrap(),
+            )
+            .await
+            .unwrap();
+            let count = zip.file().entries().len();
+            assert_eq!(count, expected_names.len());
+            assert!(
+                zip.file()
+                    .entries()
+                    .iter()
+                    .map(|entry| entry.filename().as_str().unwrap())
+                    .eq(expected_names)
+            );
+            for index in 0..count {
+                let mut reader = zip.reader_with_entry(index).await.unwrap();
+                let mut bytes = Vec::new();
+                reader.read_to_end_checked(&mut bytes).await.unwrap();
+                let expected: &[u8] =
+                    if reader.entry().filename().as_str().unwrap() == "assets/font.bin" {
+                        &[0, 0xff, 0x80]
+                    } else {
+                        &[0xff, b'\r', b'\n', 0]
+                    };
+                assert_eq!(bytes, expected);
+            }
+        }
     }
 
     #[test]

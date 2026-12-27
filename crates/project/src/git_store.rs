@@ -1112,6 +1112,7 @@ impl GitStore {
         client.add_entity_request_handler(Self::handle_git_diff);
         client.add_entity_request_handler(Self::handle_tree_diff);
         client.add_entity_request_handler(Self::handle_get_blob_content);
+        client.add_entity_request_handler(Self::handle_get_commit_file_bytes);
         client.add_entity_request_handler(Self::handle_load_commit_template);
         client.add_entity_request_handler(Self::handle_open_unstaged_diff);
         client.add_entity_request_handler(Self::handle_open_uncommitted_diff);
@@ -4936,6 +4937,28 @@ impl GitStore {
             .context("missing repository")?
             .await?;
         Ok(proto::GetBlobContentResponse { content })
+    }
+
+    async fn handle_get_commit_file_bytes(
+        this: Entity<Self>,
+        request: TypedEnvelope<proto::GetCommitFileBytes>,
+        mut cx: AsyncApp,
+    ) -> Result<proto::GetCommitFileBytesResponse> {
+        let revision = request.payload.revision.parse()?;
+        let path = RepoPath::from_proto(&request.payload.path)?;
+        let repository_id = RepositoryId(request.payload.repository_id);
+        let content = this
+            .update(&mut cx, |this, cx| {
+                let repository = this.repositories().get(&repository_id)?;
+                Some(
+                    repository
+                        .read(cx)
+                        .load_commit_file_bytes(path, revision, cx),
+                )
+            })
+            .context("missing repository")?
+            .await?;
+        Ok(proto::GetCommitFileBytesResponse { content })
     }
 
     async fn handle_load_commit_template(
@@ -10786,6 +10809,44 @@ impl Repository {
                             project_id: project_id.to_proto(),
                             repository_id: repository_id.0,
                             oid: oid.to_string(),
+                        })
+                        .await?;
+                    Ok(response.content)
+                }
+            }
+        })
+    }
+
+    pub fn load_commit_file_bytes(
+        &self,
+        path: RepoPath,
+        revision: Oid,
+        cx: &App,
+    ) -> Task<Result<Vec<u8>>> {
+        let repository_id = self.snapshot.id;
+        let repository_state = self.repository_state.clone();
+        let object_read_limiter = self.object_read_limiter.clone();
+        cx.background_spawn(async move {
+            let _permit = object_read_limiter.acquire_arc().await;
+            match repository_state.await.map_err(|err| anyhow::anyhow!(err))? {
+                RepositoryState::Local(LocalRepositoryState { backend, .. }) => {
+                    let target = format!("{revision}:{}", path.as_unix_str());
+                    backend
+                        .load_revisions(vec![target])
+                        .await?
+                        .pop()
+                        .flatten()
+                        .with_context(|| {
+                            format!("{} at {revision} is not a Git blob", path.as_unix_str())
+                        })
+                }
+                RepositoryState::Remote(RemoteRepositoryState { client, project_id }) => {
+                    let response = client
+                        .request(proto::GetCommitFileBytes {
+                            project_id: project_id.to_proto(),
+                            repository_id: repository_id.0,
+                            path: path.as_unix_str().to_owned(),
+                            revision: revision.to_string(),
                         })
                         .await?;
                     Ok(response.content)

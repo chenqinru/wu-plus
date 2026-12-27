@@ -301,7 +301,11 @@ pub(crate) fn write_target_list(
     Ok(())
 }
 
-fn drain(mut reader: impl Read, limit_reached: &AtomicBool) -> std::io::Result<Vec<u8>> {
+fn drain(
+    mut reader: impl Read,
+    limit_reached: &AtomicBool,
+    limit: Option<usize>,
+) -> std::io::Result<Vec<u8>> {
     let mut buffer = [0; 8192];
     let mut output = Vec::new();
     loop {
@@ -309,7 +313,7 @@ fn drain(mut reader: impl Read, limit_reached: &AtomicBool) -> std::io::Result<V
         if count == 0 {
             return Ok(output);
         }
-        if count > OUTPUT_LIMIT - output.len() {
+        if limit.is_some_and(|limit| count > limit - output.len()) {
             limit_reached.store(true, Ordering::Relaxed);
             return Ok(output);
         }
@@ -394,6 +398,64 @@ fn run_client(
     cancellation: &Cancellation,
     exit_policy: ExitPolicy,
 ) -> Result<String, RpcError> {
+    let stdout = run_client_bytes(
+        client,
+        cwd,
+        args,
+        password,
+        timeout,
+        cancellation,
+        exit_policy,
+        Some(OUTPUT_LIMIT),
+    )?;
+    match String::from_utf8(stdout) {
+        Ok(output) => Ok(output),
+        #[cfg(windows)]
+        Err(error)
+            if !client.utf8
+                && !args.iter().any(|arg| arg == "--xml")
+                && !args.first().is_some_and(|command| command == "cat") =>
+        {
+            windows::decode_output(error.as_bytes()).ok_or_else(binary_output)
+        }
+        Err(_) => Err(binary_output()),
+    }
+}
+
+pub fn run_bytes(
+    cwd: Option<&Path>,
+    args: &[OsString],
+    password: Option<&str>,
+    timeout: Duration,
+    cancellation: &Cancellation,
+) -> Result<Vec<u8>, RpcError> {
+    cancellation.check()?;
+    run_client_bytes(
+        client(cancellation)?,
+        cwd,
+        args,
+        password,
+        timeout,
+        cancellation,
+        ExitPolicy::Success,
+        None,
+    )
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "The provider manages SVN process groups and pipes on its worker threads"
+)]
+fn run_client_bytes(
+    client: &Client,
+    cwd: Option<&Path>,
+    args: &[OsString],
+    password: Option<&str>,
+    timeout: Duration,
+    cancellation: &Cancellation,
+    exit_policy: ExitPolicy,
+    stdout_limit: Option<usize>,
+) -> Result<Vec<u8>, RpcError> {
     cancellation.check()?;
     let mut command = client.command(args)?;
     command
@@ -425,11 +487,11 @@ fn run_client(
     let limit_reached = Arc::new(AtomicBool::new(false));
     let stdout = thread::spawn({
         let limit_reached = limit_reached.clone();
-        move || drain(stdout, &limit_reached)
+        move || drain(stdout, &limit_reached, stdout_limit)
     });
     let stderr = thread::spawn({
         let limit_reached = limit_reached.clone();
-        move || drain(stderr, &limit_reached)
+        move || drain(stderr, &limit_reached, Some(OUTPUT_LIMIT))
     });
 
     let result = (|| {
@@ -501,18 +563,7 @@ fn run_client(
             return Err(RpcError::svn(message, status.code()));
         }
     }
-    match String::from_utf8(stdout) {
-        Ok(output) => Ok(output),
-        #[cfg(windows)]
-        Err(error)
-            if !client.utf8
-                && !args.iter().any(|arg| arg == "--xml")
-                && !args.first().is_some_and(|command| command == "cat") =>
-        {
-            windows::decode_output(error.as_bytes()).ok_or_else(binary_output)
-        }
-        Err(_) => Err(binary_output()),
-    }
+    Ok(stdout)
 }
 
 fn output_limit() -> RpcError {

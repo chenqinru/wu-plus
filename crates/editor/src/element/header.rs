@@ -683,7 +683,12 @@ pub(crate) fn render_buffer_header(
     let file = buffer.file();
     let can_open_excerpts = file.is_none_or(|file| file.can_open());
     let path_style = file.map(|file| file.path_style(cx));
-    let relative_path = buffer.resolve_file_path(include_root, cx);
+    let display_path = file.and_then(|file| file.header_display_path());
+    let tooltip_path = display_path
+        .and_then(|_| file.map(|file| file.full_path(cx).to_string_lossy().into_owned()));
+    let relative_path = display_path
+        .map(str::to_owned)
+        .or_else(|| buffer.resolve_file_path(include_root, cx));
     let (parent_path, filename) = if let Some(path) = &relative_path {
         if let Some(path_style) = path_style {
             let (dir, file_name) = path_style.split(path);
@@ -837,12 +842,13 @@ pub(crate) fn render_buffer_header(
                                     .map(SharedString::from)
                                     .unwrap_or_else(|| MultiBuffer::DEFAULT_TITLE.into());
 
-                                let full_path = match parent_path.as_deref() {
-                                    Some(parent) if !parent.is_empty() => {
-                                        format!("{}{}", parent, filename.as_str())
-                                    }
-                                    _ => filename.as_str().to_string(),
-                                };
+                                let full_path =
+                                    tooltip_path.unwrap_or_else(|| match parent_path.as_deref() {
+                                        Some(parent) if !parent.is_empty() => {
+                                            format!("{}{}", parent, filename.as_str())
+                                        }
+                                        _ => filename.as_str().to_string(),
+                                    });
 
                                 path_header
                                     .child(

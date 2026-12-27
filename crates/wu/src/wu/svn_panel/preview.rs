@@ -261,22 +261,42 @@ pub(super) fn show_diff(
     scope: Scope,
     root: Option<PathBuf>,
     comparison: DiffResult,
+    historical: bool,
     window: &mut Window,
     cx: &mut App,
 ) {
+    let history_path = |path: &str| historical.then(|| repository_history_path(path));
     match (comparison.file, comparison.details) {
-        (Some(file), supplement) => diff(workspace, scope, root, file, supplement, window, cx),
-        (None, Some(details)) => diff(workspace, scope, root, details, None, window, cx),
+        (Some(file), supplement) => diff(
+            workspace, scope, root, file, supplement, historical, window, cx,
+        ),
+        (None, Some(details)) => diff(
+            workspace, scope, root, details, None, historical, window, cx,
+        ),
         (None, None) => {
             let message = match comparison.reason.as_deref() {
                 Some("directory") => t!("Open the changed files to review this directory."),
                 Some("binary") => t!("No text diff is available for this file."),
                 _ => t!("No text changes to compare."),
             };
+            let repository_path = history_path(&comparison.path);
+            let prefix = root.as_ref().and_then(|root| {
+                scope
+                    .panel
+                    .read_with(cx, |panel, _| panel.history_path_prefix(root))
+                    .ok()
+                    .flatten()
+            });
+            let title = repository_path
+                .as_ref()
+                .map_or(comparison.path.as_str(), |path| {
+                    history::display_history_path(path, prefix.as_deref())
+                });
             notice(
                 workspace,
                 scope,
-                comparison.path.into(),
+                title.to_owned().into(),
+                repository_path.map(Into::into),
                 message,
                 window,
                 cx,
@@ -285,10 +305,117 @@ pub(super) fn show_diff(
     }
 }
 
+fn repository_history_path(path: &str) -> String {
+    let key = history::history_path_key(path);
+    if key == "." {
+        "/".to_owned()
+    } else {
+        format!("/{key}")
+    }
+}
+
+#[cfg(test)]
+mod history_path_tests {
+    use super::*;
+
+    #[gpui::test]
+    async fn revision_excerpts_use_repository_keys_for_focus_and_relative_paths_for_headers(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(workspace::AppState::test);
+        let fs = fs::FakeFs::new(cx.executor());
+        let root = PathBuf::from(util::path!("/project"));
+        fs.insert_tree(&root, json!({"app": {}})).await;
+        let project = project::Project::test(fs, [root.as_path()], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let panel = workspace.update_in(cx, |_, window, cx| {
+            let workspace = cx.weak_entity();
+            cx.new(|cx| SvnPanel::new(workspace, project, None, window, cx))
+        });
+        let focused = "/ghhy/api/app/Order.php";
+        let sibling = "/ghhy/admin_code/app/Order.php";
+        let file = |path: &str, sort_order| DiffFile {
+            path: path.into(),
+            base: "old\n".into(),
+            head: "new\n".into(),
+            from: "r11".into(),
+            to: "r12".into(),
+            kind: DiffKind::Content,
+            sort_order: Some(sort_order),
+        };
+        panel.update_in(cx, |panel, window, cx| {
+            panel.repos.push(Repo {
+                copy: Copy {
+                    root: root.clone(),
+                    url: "https://example.org/repo/ghhy/api".into(),
+                    repository_url: "https://example.org/repo".into(),
+                    revision: "12".into(),
+                },
+                entries: Vec::new(),
+                error: None,
+            });
+            panel.preview_request = Some(PreviewRequest::Revision {
+                id: None,
+                root: root.clone(),
+                revision: 12,
+                target: Some(history::history_path_key(focused).to_owned()),
+                focused: false,
+                background: false,
+            });
+            revision_diff(
+                workspace.downgrade(),
+                Scope::new(panel.preview_generation, cx),
+                root.clone(),
+                12,
+                WorktreeDiff {
+                    files: vec![
+                        file(history::history_path_key(focused), 1),
+                        file(history::history_path_key(sibling), 0),
+                    ],
+                    other: Vec::new(),
+                    limited: false,
+                    stats: None,
+                    metadata: RevisionMetadata::default(),
+                },
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, cx| {
+            let item = workspace.active_item_as::<WorkingCopyDiff>(cx).unwrap();
+            let item = item.read(cx);
+            let multibuffer = item.multibuffer.read(cx);
+            let snapshot = multibuffer.snapshot(cx);
+            for (original, display) in [(focused, "app/Order.php"), (sibling, sibling)] {
+                let key = &item.paths[history::history_path_key(original)];
+                let position = multibuffer.location_for_path(key, cx).unwrap();
+                let (anchor, _) = snapshot.anchor_to_buffer_anchor(position).unwrap();
+                let file = snapshot
+                    .buffer_for_id(anchor.buffer_id)
+                    .unwrap()
+                    .file()
+                    .unwrap();
+                assert_eq!(file.header_display_path(), Some(display));
+                assert_eq!(file.full_path(cx), PathBuf::from(original));
+            }
+            let editor = item.editor.read(cx).rhs_editor().read(cx);
+            let selection = editor.selections.newest_anchor().start;
+            let (anchor, _) = snapshot.anchor_to_buffer_anchor(selection).unwrap();
+            assert_eq!(
+                snapshot.path_for_buffer(anchor.buffer_id),
+                item.paths.get(history::history_path_key(focused))
+            );
+        });
+    }
+}
+
 fn notice(
     workspace: WeakEntity<Workspace>,
     scope: Scope,
     title: SharedString,
+    repository_path: Option<SharedString>,
     message: SharedString,
     window: &mut Window,
     cx: &mut App,
@@ -296,6 +423,7 @@ fn notice(
     if let Some(workspace) = workspace.upgrade() {
         let item = cx.new(|cx| DiffNotice {
             title,
+            repository_path,
             message,
             focus: cx.focus_handle(),
             nav_history: None,
@@ -306,6 +434,7 @@ fn notice(
 
 struct DiffNotice {
     title: SharedString,
+    repository_path: Option<SharedString>,
     message: SharedString,
     focus: FocusHandle,
     nav_history: Option<ItemNavHistory>,
@@ -338,6 +467,10 @@ impl Item for DiffNotice {
         } else {
             self.title.clone()
         }
+    }
+
+    fn tab_tooltip_text(&self, _: &App) -> Option<SharedString> {
+        self.repository_path.clone()
     }
 }
 
@@ -563,7 +696,7 @@ fn comparison_diff(
             .other
             .iter()
             .enumerate()
-            .map(|(index, path)| (path.trim_start_matches('/').to_owned(), index as u32 + 2))
+            .map(|(index, path)| (history::history_path_key(path).to_owned(), index as u32 + 2))
             .collect()
     } else {
         BTreeMap::new()
@@ -571,7 +704,7 @@ fn comparison_diff(
     window
         .spawn(cx, async move |cx| {
             let prepared = async {
-                let (revision, order) = scope.panel.read_with(cx, |panel, _| {
+                let (revision, order, prefix) = scope.panel.read_with(cx, |panel, _| {
                     let revision = match &panel.preview_request {
                         Some(PreviewRequest::Worktree { revision, .. }) => *revision,
                         _ => 0,
@@ -585,7 +718,8 @@ fn comparison_diff(
                         .enumerate()
                         .map(|(index, entry)| (entry.path.clone(), index as u64))
                         .collect::<BTreeMap<_, _>>();
-                    (revision, order)
+                    let prefix = historical_revision.and_then(|_| panel.history_path_prefix(&root));
+                    (revision, order, prefix)
                 })?;
                 let (project, languages, loaded) = workspace.read_with(cx, |workspace, cx| {
                     let project = workspace.project().clone();
@@ -614,10 +748,20 @@ fn comparison_diff(
                 })?;
                 let mut paths = BTreeMap::new();
                 let mut excerpts = Vec::new();
-                for (index, file) in comparison.files.into_iter().enumerate() {
+                for (index, mut file) in comparison.files.into_iter().enumerate() {
                     if !cx.update(|_, cx| scope.is_current(cx))? {
                         return anyhow::Ok(None);
                     }
+                    let repository_path =
+                        historical_revision.map(|_| repository_history_path(&file.path));
+                    if let Some(path) = &repository_path {
+                        file.path = history::history_path_key(path).to_owned();
+                    }
+                    let display_path = repository_path
+                        .as_deref()
+                        .map_or(file.path.as_str(), |path| {
+                            history::display_history_path(path, prefix.as_deref())
+                        });
                     let sort_prefix = if historical_revision.is_some() {
                         file.sort_order.unwrap_or(index as u64)
                     } else {
@@ -647,10 +791,12 @@ fn comparison_diff(
                     let absolute_path = root.join(&file.path);
                     let file_handle: Option<Arc<dyn language::File>> =
                         project.read_with(cx, |project, cx| {
-                            if historical_revision.is_some() {
+                            if let Some(repository_path) = &repository_path {
                                 let (worktree, _) = project.find_worktree(&root, cx)?;
                                 return Some(Arc::new(RevisionFile {
                                     path: path.path.clone(),
+                                    repository_path: PathBuf::from(repository_path),
+                                    display_path: display_path.to_owned(),
                                     worktree_id: worktree.read(cx).id(),
                                 })
                                     as Arc<dyn language::File>);
@@ -674,7 +820,7 @@ fn comparison_diff(
                     let file_label = file
                         .kind
                         .label()
-                        .map(|label| format!("{} · {label}", file.path));
+                        .map(|label| format!("{display_path} · {label}"));
                     let make_buffer = |content: String, cx: &mut Context<Buffer>| {
                         let content = if let Some(label) = &file_label {
                             format!("{label}\n{content}")
@@ -706,7 +852,17 @@ fn comparison_diff(
                         excerpts.push((path, new, diff, ranges));
                     }
                 }
-                anyhow::Ok(Some((project, paths, excerpts)))
+                let other = if historical_revision.is_some() {
+                    comparison
+                        .other
+                        .iter()
+                        .map(|path| history::display_history_path(path, prefix.as_deref()))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                } else {
+                    comparison.other.join("\n")
+                };
+                anyhow::Ok(Some((project, paths, excerpts, other)))
             }
             .await;
 
@@ -745,7 +901,7 @@ fn comparison_diff(
                             background,
                         )
                     };
-                let (project, paths, excerpts) = match prepared {
+                let (project, paths, excerpts, other) = match prepared {
                     Ok(Some(prepared)) => prepared,
                     Ok(None) => return,
                     Err(error) => {
@@ -905,7 +1061,7 @@ fn comparison_diff(
                         } else {
                             t!("Changes without a text diff")
                         };
-                        Some(format!("{heading}\n\n{}", comparison.other.join("\n")))
+                        Some(format!("{heading}\n\n{other}"))
                     } else if !focused && paths.is_empty() && !merge {
                         Some(t!("No SVN changes.").to_string())
                     } else {
@@ -1015,6 +1171,8 @@ struct WorkingCopyDiff {
 
 struct RevisionFile {
     path: Arc<util::rel_path::RelPath>,
+    repository_path: PathBuf,
+    display_path: String,
     worktree_id: settings::WorktreeId,
 }
 
@@ -1032,11 +1190,15 @@ impl language::File for RevisionFile {
     }
 
     fn full_path(&self, _: &App) -> PathBuf {
-        self.path.as_std_path().to_owned()
+        self.repository_path.clone()
+    }
+
+    fn header_display_path(&self) -> Option<&str> {
+        Some(&self.display_path)
     }
 
     fn path_style(&self, _: &App) -> util::paths::PathStyle {
-        util::paths::PathStyle::local()
+        util::paths::PathStyle::Unix
     }
 
     fn file_name<'a>(&'a self, _: &'a App) -> &'a str {
@@ -1691,6 +1853,7 @@ fn diff(
     root: Option<PathBuf>,
     file: DiffFile,
     supplement: Option<DiffFile>,
+    historical: bool,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -1748,14 +1911,33 @@ fn diff(
             }
             workspace.update_in(cx, |workbench, window, cx| {
                 let entity = cx.entity();
-                let title = file.kind.label().map_or(file.path.clone(), |label| {
-                    format!("{} · {label}", file.path)
+                let repository_path = historical.then(|| repository_history_path(&file.path));
+                let prefix = root.as_ref().and_then(|root| {
+                    scope
+                        .panel
+                        .read_with(cx, |panel, _| panel.history_path_prefix(root))
+                        .ok()
+                        .flatten()
                 });
+                let display_path = repository_path
+                    .as_deref()
+                    .map_or(file.path.as_str(), |path| {
+                        history::display_history_path(path, prefix.as_deref())
+                    });
+                let title = file.kind.label().map_or_else(
+                    || display_path.to_owned(),
+                    |label| format!("{display_path} · {label}"),
+                );
                 let item = cx.new(|cx| {
                     let view = FileDiffView::new(
                         old_buffer, new_buffer, diff, project, entity, window, cx,
                     )
                     .with_snapshot_labels(title, file.from, file.to, cx);
+                    let view = if let Some(path) = repository_path {
+                        view.with_snapshot_path_tooltip(path)
+                    } else {
+                        view
+                    };
                     if let Some((details, counterpart)) = supplement.zip(counterpart) {
                         let panel = scope.panel.clone();
                         let workspace = workspace.clone();
@@ -1776,6 +1958,7 @@ fn diff(
                                 root.clone(),
                                 details.clone(),
                                 Some(counterpart.clone()),
+                                historical,
                                 window,
                                 cx,
                             );

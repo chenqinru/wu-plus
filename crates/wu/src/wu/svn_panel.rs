@@ -1174,9 +1174,11 @@ impl SvnPanel {
                     id: Some(id),
                     root,
                     revision,
-                    target: arguments
-                        .remove("path")
-                        .and_then(|path| path.as_str().map(str::to_owned)),
+                    target: arguments.remove("path").and_then(|path| {
+                        path.as_str()
+                            .map(history::history_path_key)
+                            .map(str::to_owned)
+                    }),
                     focused: focus_path.is_some(),
                     background,
                 }
@@ -1660,7 +1662,15 @@ impl SvnPanel {
                 let diff =
                     serde_json::from_value::<preview::DiffResult>(result).map_err(decode_error)?;
                 let scope = preview::Scope::new(self.preview_generation, cx);
-                preview::show_diff(self.workspace.clone(), scope, root, diff, window, cx);
+                preview::show_diff(
+                    self.workspace.clone(),
+                    scope,
+                    root,
+                    diff,
+                    operation == Some("revision_file_range"),
+                    window,
+                    cx,
+                );
             }
             Output::RevisionReview { revision } => {
                 let review = serde_json::from_value(result).map_err(decode_error)?;

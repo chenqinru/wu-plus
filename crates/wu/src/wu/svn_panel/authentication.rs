@@ -18,6 +18,7 @@ fn request_uses_credentials(method: &str, params: &Value) -> bool {
                 "history"
                 | "revision_review"
                 | "revision_file_range"
+                | "revision_file_bytes"
                 | "blame"
                 | "branches"
                 | "switch_targets",
@@ -302,7 +303,9 @@ pub(super) fn operation_label(operation: Option<&str>) -> SharedString {
         Some("switch_targets") => t!("Switch Branch"),
         Some("lock") => form::Kind::Lock.label(),
         Some("unlock") => t!("SVN Unlock"),
-        Some("revision_review" | "revision_file_range") => t!("SVN History"),
+        Some("revision_review" | "revision_file_range" | "revision_file_bytes") => {
+            t!("SVN History")
+        }
         Some("worktree_diff") => t!("Working Copy Diff"),
         Some("conflict" | "resolve") => t!("Resolve SVN Conflict"),
         Some("add") => t!("SVN Add"),
@@ -676,6 +679,7 @@ mod tests {
             ("status", json!({"remote":true})),
             ("read", json!({"operation":"diff","revision":"HEAD"})),
             ("read", json!({"operation":"blame"})),
+            ("read", json!({"operation":"revision_file_bytes"})),
             ("write", json!({"operation":"commit"})),
             ("write", json!({"operation":"merge","dry_run":true})),
         ] {

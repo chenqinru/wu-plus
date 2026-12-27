@@ -37,6 +37,7 @@ pub struct FileDiffView {
     editor: Entity<SplittableEditor>,
     old_buffer: Entity<Buffer>,
     snapshot_labels: Option<[String; 3]>,
+    snapshot_path_tooltip: Option<String>,
     snapshot_action: Option<(SharedString, Rc<dyn Fn(&mut Window, &mut App)>)>,
     new_buffer: Entity<Buffer>,
     buffer_changes_tx: watch::Sender<()>,
@@ -187,6 +188,7 @@ impl FileDiffView {
             buffer_changes_tx,
             old_buffer,
             snapshot_labels: None,
+            snapshot_path_tooltip: None,
             snapshot_action: None,
             new_buffer,
             _recalculate_diff_task: cx.spawn(async move |this, cx| {
@@ -240,6 +242,11 @@ impl FileDiffView {
             });
         });
         self.snapshot_labels = Some([title, old_label, new_label]);
+        self
+    }
+
+    pub fn with_snapshot_path_tooltip(mut self, path: String) -> Self {
+        self.snapshot_path_tooltip = Some(path);
         self
     }
 
@@ -331,6 +338,7 @@ impl Item for FileDiffView {
 
     fn tab_tooltip_text(&self, cx: &App) -> Option<ui::SharedString> {
         if let Some([title, old_label, new_label]) = &self.snapshot_labels {
+            let title = self.snapshot_path_tooltip.as_ref().unwrap_or(title);
             return Some(format!("{title} · {old_label} ↔ {new_label}").into());
         }
         let path = |buffer: &Entity<Buffer>| {
@@ -554,13 +562,16 @@ impl Render for FileDiffStyleToolbar {
             .pl_0p5()
             .gap_1()
             .child(DiffStyleControls::new(editor))
-            .when_some(file_diff.snapshot_action.clone(), |toolbar, (label, action)| {
-                toolbar.child(
-                    Button::new("snapshot-details", label)
-                        .size(ButtonSize::Compact)
-                        .on_click(move |_, window, cx| action(window, cx)),
-                )
-            })
+            .when_some(
+                file_diff.snapshot_action.clone(),
+                |toolbar, (label, action)| {
+                    toolbar.child(
+                        Button::new("snapshot-details", label)
+                            .size(ButtonSize::Compact)
+                            .on_click(move |_, window, cx| action(window, cx)),
+                    )
+                },
+            )
             .when(file_diff.snapshot_labels.is_some(), |toolbar| {
                 toolbar.child(DiffHunkNavigation::new(rhs.focus_handle(cx), true))
             })

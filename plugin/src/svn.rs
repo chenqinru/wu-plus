@@ -317,12 +317,30 @@ impl Auth {
 
 fn command(
     cwd: Option<&Path>,
-    mut args: Vec<OsString>,
+    args: Vec<OsString>,
     targets: Vec<OsString>,
     auth: &Auth,
     realm: Option<&str>,
     cancellation: &Cancellation,
 ) -> Result<String> {
+    command_with(cwd, args, targets, auth, realm, cancellation, process::run)
+}
+
+fn command_with<Output>(
+    cwd: Option<&Path>,
+    mut args: Vec<OsString>,
+    targets: Vec<OsString>,
+    auth: &Auth,
+    realm: Option<&str>,
+    cancellation: &Cancellation,
+    run: impl FnOnce(
+        Option<&Path>,
+        &[OsString],
+        Option<&str>,
+        Duration,
+        &Cancellation,
+    ) -> Result<Output>,
+) -> Result<Output> {
     args.push("--non-interactive".into());
     let mut password = None;
     if !auth.username.is_empty() || auth.password.is_some() {
@@ -355,7 +373,7 @@ fn command(
         args.push("--".into());
         args.extend(targets);
     }
-    let output = process::run(
+    let output = run(
         cwd,
         &args,
         password.as_ref().map(|password| password.as_str()),
