@@ -43,7 +43,6 @@
   "Cherry-picking {sha} is ready. Review the changes, then commit.": "拣选 {sha} 已就绪。请检查更改后提交。",
   "Cherry-picking {sha} stopped on conflicts. Fix them, then commit.": "拣选 {sha} 时遇到冲突。请解决冲突后提交。",
   "Choose Agent and Model": "选择智能体和模型",
-  "Clear Search": "清除搜索",
   "Clipboard ↔ {location}": "剪贴板 ↔ {location}",
   "Clone a repository from GitHub or other sources.": "从 GitHub 或其他来源克隆仓库。",
   "Close": "关闭",
