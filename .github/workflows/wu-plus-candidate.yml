@@ -1,8 +1,6 @@
 name: Wu Plus candidate
 
 on:
-  schedule:
-    - cron: '17 3 * * *'
   workflow_dispatch:
     inputs:
       wu_version:
@@ -35,7 +33,6 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.release.outputs.version }}
-      needed: ${{ steps.release.outputs.needed }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -43,7 +40,6 @@ jobs:
           fetch-depth: 0
       - id: release
         env:
-          GH_TOKEN: ${{ github.token }}
           REQUESTED_WU: ${{ inputs.wu_version }}
         run: |
           tag=$(jq -er .tag scripts/wu-upstream.json)
@@ -64,22 +60,10 @@ jobs:
             printf '此提交固定在 Wu %s，请先在集成分支合入目标版本。\n' "$tag" >&2
             exit 1
           fi
-          needed=true
-          if [[ $GITHUB_EVENT_NAME == schedule ]]; then
-            latest=$(scripts/upstream-release.sh | jq -er .tag)
-            if [[ $latest != "$tag" ]]; then
-              printf '上游已发布 %s，当前提交仍固定在 %s。\n' "$latest" "$tag" >> "$GITHUB_STEP_SUMMARY"
-            fi
-            artifacts=$(gh api -X GET "repos/$GITHUB_REPOSITORY/actions/artifacts" -f name="wu-plus-candidate-$GITHUB_SHA")
-            if jq -e 'any(.artifacts[]; .expired == false)' <<<"$artifacts" >/dev/null; then
-              needed=false
-            fi
-          fi
-          printf 'version=%s\nneeded=%s\n' "$version" "$needed" >> "$GITHUB_OUTPUT"
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
 
   bundle-macos:
     needs: discover
-    if: needs.discover.outputs.needed == 'true'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 300
     strategy:
@@ -105,7 +89,7 @@ jobs:
             pkg-config --version
           fi
       - name: Cache macOS Rust dependencies
-        if: github.event_name == 'schedule' || inputs.rust_cache
+        if: inputs.rust_cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: wu-plus-candidate-${{ matrix.arch }}
@@ -165,7 +149,6 @@ jobs:
 
   bundle-linux:
     needs: discover
-    if: needs.discover.outputs.needed == 'true'
     timeout-minutes: 300
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -208,7 +191,6 @@ jobs:
 
   bundle-windows:
     needs: discover
-    if: needs.discover.outputs.needed == 'true'
     runs-on: windows-2022
     timeout-minutes: 300
     steps:
@@ -216,7 +198,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Cache Windows Rust dependencies
-        if: github.event_name == 'schedule' || inputs.rust_cache
+        if: inputs.rust_cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: wu-plus-candidate-windows-x86_64

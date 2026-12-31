@@ -34,7 +34,7 @@ SVN 测试使用临时仓库和本机 `svnserve`，覆盖提交范围、更新�
 | 工作流 | 用途 | 产物 |
 | --- | --- | --- |
 | **Wu Plus verify** | 向 `main` 推送或提交 PR 时自动运行源码检查和回归测试。可手动选择 `all`、`macos`、`linux` 或 `windows` 打包验收 | 手动验收生成内置 SVN 的开发包，保留 7 天 |
-| **Wu Plus candidate** | 手动运行或定时检查后测试 SVN 并构建正式候选 | macOS Apple Silicon 与 Intel、Linux x86_64 与 ARM64、Windows x86_64 的候选包，各包均内置 SVN 后台 |
+| **Wu Plus candidate** | 手动运行时测试 SVN 并构建正式候选 | macOS Apple Silicon 与 Intel、Linux x86_64 与 ARM64、Windows x86_64 的候选包，各包均内置 SVN 后台 |
 | **Wu Plus publish** | 手动发布已验收的完整候选 | GitHub Releases 及应用内更新使用的正式资产 |
 
 手动验收默认运行 5 个构建任务，覆盖 macOS Apple Silicon 和 Intel、Linux x86_64 和 ARM64、Windows x86_64。每个任务先运行真实 SVN 集成测试，再打包 `Wu Plus Dev`，从 App、解压后的 Linux 包或实际安装的 Windows 目录验证内置 SVN 后台的协议握手和取消操作。Windows 还会用同一安装包走一次应用内更新的暂存和替换流程。验收构建省去远程服务端，macOS 使用临时签名并以 ZIP 提供。需要验证图形界面时，从运行详情的 **Artifacts** 下载对应包，在目标机器上用独立配置打开演示工作区。
@@ -63,7 +63,7 @@ macOS 正式候选有两个任务，Apple Silicon 使用 `macos-15`，Intel 使�
 
 ### 跟进 Wu 上游
 
-1. 定时任务会查找上游正式发布，并在运行摘要提示版本差异。把新标签对应的提交合入集成分支，更新 `scripts/wu-upstream.json` 的标签和提交。
+1. 运行 `scripts/upstream-release.sh` 查看上游最新正式版本。把新标签对应的提交合入集成分支，更新 `scripts/wu-upstream.json` 的标签和提交。
 2. 在集成分支运行 `scripts/wu.sh check`，再用快速验收或本地包验证实际工作区。传给脚本或候选工作流的上游版本应与该提交固定的标签一致。
 3. 将通过验收的源码合入默认分支，构建完整候选。`crates/wu/Cargo.toml` 和 `Cargo.lock` 跟随上游 Wu 版本。Wu Plus 的第四段取自 `crates/release_channel/WU_PLUS_REVISION`。同一上游版本发布修复时递增第四段，跟进新上游版本时从 `1` 开始。
 
